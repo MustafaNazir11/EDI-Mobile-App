@@ -37,6 +37,14 @@ class DatabaseService {
   Database? _database;
   String? _testDatabasePath;
 
+  /// Create a new database service instance with the given path.
+  /// Use this to test persistence across close/reopen cycles.
+  factory DatabaseService.withPath(String path) {
+    final service = DatabaseService._privateConstructor();
+    service._testDatabasePath = path;
+    return service;
+  }
+
   /// Set test database path (for unit testing).
   void setTestDatabasePath(String path) {
     _testDatabasePath = path;
@@ -55,8 +63,15 @@ class DatabaseService {
     return await openDatabase(
       path,
       version: _databaseVersion,
+      onConfigure: _onConfigure,
       onCreate: _onCreate,
     );
+  }
+
+  /// Configure database - enable foreign keys for SQLite.
+  Future<void> _onConfigure(Database db) async {
+    // Enable foreign key enforcement for SQLite
+    await db.execute('PRAGMA foreign_keys = ON');
   }
 
   /// Create database tables on first creation.
@@ -129,6 +144,15 @@ class DatabaseService {
       // Database doesn't exist, that's fine
     }
     _database = null;
+  }
+
+  /// Close the database connection without deleting the file.
+  /// Use this to test persistence across close/reopen cycles.
+  Future<void> closeDatabase() async {
+    if (_database != null) {
+      await _database!.close();
+      _database = null;
+    }
   }
 
   // ==================== SOS Operations ====================
@@ -219,6 +243,15 @@ class DatabaseService {
     return await getSosByStatus(SosStatus.pending);
   }
 
+  /// Get all SOS messages regardless of status.
+  Future<List<Map<String, dynamic>>> getAllSos() async {
+    final db = await database;
+    return await db.query(
+      'sos',
+      orderBy: 'created_at ASC',
+    );
+  }
+
   /// Update SOS status.
   Future<int> updateSosStatus(String id, String status) async {
     final db = await database;
@@ -293,6 +326,14 @@ class DatabaseService {
       where: 'sos_id = ?',
       whereArgs: [sosId],
     );
+  }
+
+  /// Get all processed SOS IDs.
+  /// Returns a list of SOS IDs that have been marked as processed.
+  Future<List<String>> getProcessedSosIds() async {
+    final db = await database;
+    final dbRecords = await db.query('seen_ids', orderBy: 'processed_at ASC');
+    return dbRecords.map((record) => record['sos_id'] as String).toList();
   }
 
   // ==================== Delivery Tracking ====================
