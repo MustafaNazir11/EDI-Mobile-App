@@ -1,12 +1,28 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../../core/location/location_service.dart';
 import '../../../core/theme/app_colors.dart';
+import '../../sos/services/sos_creation_service.dart';
+import '../../sos/services/sos_sender.dart';
 
 class ReportIncidentScreen extends StatefulWidget {
-  const ReportIncidentScreen({super.key, this.initialCategory});
+  const ReportIncidentScreen({
+    super.key,
+    this.initialCategory,
+    this.locationService,
+    this.creationService,
+    this.sender,
+  });
 
   final String? initialCategory;
+
+  /// Optional overrides, mainly for tests. Defaults are the real services.
+  final LocationService? locationService;
+  final SosCreationService? creationService;
+
+  /// Integration point for SOS transmission (Members 2 and 3).
+  final SosSender? sender;
 
   @override
   State<ReportIncidentScreen> createState() => _ReportIncidentScreenState();
@@ -44,9 +60,34 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
   String? _selectedCategory;
   String? _categoryError;
 
+  final _descriptionController = TextEditingController();
+  final _peopleController = TextEditingController();
+  final _additionalInfoController = TextEditingController();
+
+  late final LocationService _locationService;
+  late final SosCreationService _creationService;
+  late final SosSender _sender;
+
+  LocationResult? _locationResult;
+  bool _gettingLocation = false;
+  bool _isSubmitting = false;
+
+  @override
+  void dispose() {
+    _descriptionController.dispose();
+    _peopleController.dispose();
+    _additionalInfoController.dispose();
+    super.dispose();
+  }
+
   @override
   void initState() {
     super.initState();
+    _locationService = widget.locationService ?? LocationService();
+    _creationService =
+        widget.creationService ??
+        SosCreationService(locationService: _locationService);
+    _sender = widget.sender ?? const UnavailableSosSender();
     if (_categories.any(
       (category) => category.name == widget.initialCategory,
     )) {
@@ -55,6 +96,8 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
   }
 
   Future<void> _submitReport() async {
+    if (_isSubmitting) return;
+
     final isValid = _formKey.currentState!.validate();
     setState(() {
       _categoryError = _selectedCategory == null
@@ -63,15 +106,62 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
     });
     if (!isValid || _selectedCategory == null) return;
 
+    setState(() => _isSubmitting = true);
+
+    SosCreationResult? created;
+    SosSendResult? sendResult;
+    Object? error;
+
+    try {
+      // Location is optional: creation succeeds even when it fails.
+      created = await _creationService.createSos(
+        category: _selectedCategory!,
+        description: _descriptionController.text,
+        peopleAffected: int.tryParse(_peopleController.text.trim()),
+        additionalInfo: _additionalInfoController.text,
+        knownLocation: _locationResult,
+      );
+      sendResult = await _sender.send(created.sos);
+    } catch (e) {
+      error = e;
+    }
+
+    if (!mounted) return;
+    setState(() => _isSubmitting = false);
+
+    final String title;
+    String body;
+    if (created == null) {
+      title = 'SOS not created';
+      body = 'Something went wrong while creating the SOS: $error';
+    } else if (error != null) {
+      title = 'SOS created, not sent';
+      body = 'The SOS was created but sending failed: $error';
+    } else if (sendResult!.isAccepted) {
+      title = 'SOS handed to sender';
+      body =
+          '${sendResult.message} It has not been confirmed as received by '
+          'any other phone.';
+    } else {
+      title = 'SOS created, not sent';
+      body = sendResult.message;
+    }
+    if (created != null && !created.sos.hasLocation) {
+      body +=
+          '\n\nNo location was attached: '
+          '${created.locationMessage ?? 'location unavailable'}';
+    } else if (created != null && created.usedLastKnownLocation) {
+      body +=
+          '\n\nThe last known location was attached because a fresh GPS '
+          'fix was not available.';
+    }
+
     await showDialog<void>(
       context: context,
       builder: (context) => AlertDialog(
         icon: const Icon(Icons.info_outline_rounded),
-        title: const Text('Report not submitted'),
-        content: const Text(
-          'Backend submission is not implemented yet. '
-          'Your emergency report has not been sent or saved.',
-        ),
+        title: Text(title),
+        content: Text(body),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(context).pop(),
@@ -82,14 +172,30 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
     );
   }
 
-  void _showLocationNotice() {
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-        const SnackBar(
-          content: Text('GPS integration will be implemented later.'),
-        ),
-      );
+  Future<void> _addLocation() async {
+    if (_gettingLocation) return;
+    setState(() => _gettingLocation = true);
+    final result = await _locationService.tryGetCurrentLocation();
+    if (!mounted) return;
+    setState(() {
+      _locationResult = result;
+      _gettingLocation = false;
+    });
+  }
+
+  String get _locationText {
+    if (_gettingLocation) return 'Getting location...';
+    final result = _locationResult;
+    if (result == null) return 'Location not added';
+    final location = result.location;
+    if (location != null) {
+      final label = result.isLastKnown
+          ? 'Last known location added'
+          : 'Location added';
+      return '$label: ${location.latitude.toStringAsFixed(5)}, '
+          '${location.longitude.toStringAsFixed(5)}';
+    }
+    return '${result.message} The SOS will be sent without a location.';
   }
 
   @override
@@ -139,6 +245,10 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
                       ),
                       const SizedBox(height: 12),
                       TextFormField(
+                        // Keys keep field state when the category error row
+                        // is inserted above and shifts the list indices.
+                        key: const ValueKey('description'),
+                        controller: _descriptionController,
                         maxLines: 5,
                         minLines: 4,
                         maxLength: 500,
@@ -161,7 +271,11 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
                         subtitle: 'A location can help responders find you.',
                       ),
                       const SizedBox(height: 12),
-                      _LocationCard(onAddLocation: _showLocationNotice),
+                      _LocationCard(
+                        text: _locationText,
+                        busy: _gettingLocation,
+                        onAddLocation: _addLocation,
+                      ),
                       const SizedBox(height: 24),
                       _SectionLabel(
                         title: 'Optional details',
@@ -169,6 +283,10 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
                       ),
                       const SizedBox(height: 12),
                       TextFormField(
+                        // Keys keep field state when the category error row
+                        // is inserted above and shifts the list indices.
+                        key: const ValueKey('people'),
+                        controller: _peopleController,
                         keyboardType: TextInputType.number,
                         inputFormatters: [
                           FilteringTextInputFormatter.digitsOnly,
@@ -178,9 +296,22 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
                           hintText: 'For example, 2',
                           prefixIcon: Icon(Icons.people_outline_rounded),
                         ),
+                        validator: (value) {
+                          final text = value?.trim() ?? '';
+                          if (text.isEmpty) return null;
+                          final count = int.tryParse(text);
+                          if (count == null || count < 1) {
+                            return 'Enter a number of 1 or more.';
+                          }
+                          return null;
+                        },
                       ),
                       const SizedBox(height: 14),
                       TextFormField(
+                        // Keys keep field state when the category error row
+                        // is inserted above and shifts the list indices.
+                        key: const ValueKey('additionalInfo'),
+                        controller: _additionalInfoController,
                         maxLines: 3,
                         minLines: 2,
                         maxLength: 300,
@@ -201,7 +332,10 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
       ),
       bottomNavigationBar: SafeArea(
         top: false,
+        // heightFactor: 1 keeps the bar at its own height. Without it the
+        // Center expands to the whole screen and the form body gets 0 height.
         child: Center(
+          heightFactor: 1,
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 760),
             child: Padding(
@@ -209,9 +343,11 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
               child: SizedBox(
                 width: double.infinity,
                 child: ElevatedButton.icon(
-                  onPressed: _submitReport,
+                  onPressed: _isSubmitting ? null : _submitReport,
                   icon: const Icon(Icons.send_rounded),
-                  label: const Text('Submit Emergency Report'),
+                  label: Text(
+                    _isSubmitting ? 'Sending...' : 'Submit Emergency Report',
+                  ),
                   style: ElevatedButton.styleFrom(
                     backgroundColor: AppColors.emergencyRed,
                     minimumSize: const Size.fromHeight(54),
@@ -348,8 +484,14 @@ class _CategoryCard extends StatelessWidget {
 }
 
 class _LocationCard extends StatelessWidget {
-  const _LocationCard({required this.onAddLocation});
+  const _LocationCard({
+    required this.text,
+    required this.busy,
+    required this.onAddLocation,
+  });
 
+  final String text;
+  final bool busy;
   final VoidCallback onAddLocation;
 
   @override
@@ -378,7 +520,7 @@ class _LocationCard extends StatelessWidget {
           const SizedBox(width: 12),
           Expanded(
             child: Text(
-              'Location not added',
+              text,
               style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                 color: AppColors.primaryText,
                 fontWeight: FontWeight.w500,
@@ -386,7 +528,7 @@ class _LocationCard extends StatelessWidget {
             ),
           ),
           TextButton(
-            onPressed: onAddLocation,
+            onPressed: busy ? null : onAddLocation,
             child: const Text('Add Location'),
           ),
         ],
