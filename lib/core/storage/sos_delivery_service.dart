@@ -4,6 +4,7 @@ import 'package:sqflite/sqflite.dart';
 
 import 'package:herp_mobile/core/storage/database_service.dart';
 import 'package:herp_mobile/core/storage/sos_repository.dart';
+import 'package:herp_mobile/core/storage/sos_sender.dart';
 import 'package:herp_mobile/features/sos/models/sos_message.dart';
 
 /// Service for queueing SOS messages for delivery and tracking delivery state.
@@ -18,6 +19,9 @@ class SosDeliveryService {
 
   final SosRepository _repository = SosRepository.instance;
   final DatabaseService _database = DatabaseService.instance;
+
+  // In-memory guard to prevent concurrent attempts on the same delivery
+  final Set<int> _processingDeliveries = {};
 
   /// Queue an SOS message for delivery to the specified recipients.
   ///
@@ -168,5 +172,208 @@ class SosDeliveryService {
   /// Delete a delivery record.
   Future<int> deleteDelivery(int deliveryId) async {
     return await _database.deleteDelivery(deliveryId);
+  }
+
+  /// Calculate the next retry delay using exponential backoff.
+  ///
+  /// Base delay: 5 seconds.
+  /// Multiplier: 2.
+  /// Maximum delay: 1 hour (3600 seconds).
+  ///
+  /// Formula: min(5 * 2^(attemptCount - 1), 3600)
+  static const Duration _retryBaseDelay = Duration(seconds: 5);
+  static const Duration _maxRetryDelay = Duration(hours: 1);
+
+  static Duration _calculateNextRetryDelay(int attemptCount) {
+    // Base delay: 5 seconds
+    // Formula: min(5 * 2^(attemptCount - 1), 3600)
+
+    // Cap attemptCount to prevent overflow (2^30 is about 1 billion)
+    // With base of 5 seconds, 2^28 would exceed 3600 seconds
+    // We'll cap at 31 to be safe (results in 5 * 2^30 = ~5 billion seconds, way over 3600)
+    if (attemptCount > 31) {
+      return _maxRetryDelay;
+    }
+
+    // Calculate delay: 5 * 2^(attemptCount - 1)
+    final delaySeconds = _retryBaseDelay.inSeconds * (1 << (attemptCount - 1));
+    final delay = Duration(seconds: delaySeconds);
+
+    // Cap at maximum delay
+    return delay > _maxRetryDelay ? _maxRetryDelay : delay;
+  }
+
+  /// Attempt to deliver a delivery record.
+  ///
+  /// Handles success, failure, exceptions, and retry scheduling.
+  /// Uses exponential backoff for failed deliveries.
+  ///
+  /// Parameters:
+  /// - deliveryId: The ID of the delivery to attempt.
+  /// - sender: The SosSender implementation to use.
+  /// - now: Optional DateTime for testing. Uses current time if not provided.
+  Future<void> attemptDelivery(
+    int deliveryId,
+    SosSender sender, [
+    DateTime? now,
+  ]) async {
+    // Check if delivery is already being processed (in-memory guard)
+    if (_processingDeliveries.contains(deliveryId)) {
+      return;
+    }
+
+    // Acquire guard for this delivery
+    _processingDeliveries.add(deliveryId);
+
+    try {
+      // Get the delivery record
+      final delivery = await _database.getDeliveryById(deliveryId);
+
+      // If delivery doesn't exist, nothing to do
+      if (delivery == null) {
+        return;
+      }
+
+      // If delivery is already successful, don't attempt again
+      if (delivery['status'] == DeliveryStatus.success) {
+        return;
+      }
+
+      // Determine effective UTC timestamp for this attempt
+      final nowTime = (now ?? DateTime.now().toUtc()).toUtc();
+
+      final nextRetryAt = delivery['next_retry_at'] as String?;
+      if (nextRetryAt != null) {
+        final scheduledTime = DateTime.parse(nextRetryAt);
+        if (scheduledTime.isAfter(nowTime)) {
+          // Not time for retry yet
+          return;
+        }
+      }
+
+      // Get the SOS message
+      final sos = await _repository.getSosById(delivery['sos_id'] as String);
+
+      // If SOS is missing, mark as failed with error but don't delete delivery
+      if (sos == null) {
+        // Mark as failed without scheduling a retry
+        // The delivery remains in the database but won't be retried
+        await _markDeliveryFailed(
+          deliveryId,
+          'SOS message not found in database',
+          now: nowTime,
+        );
+        return;
+      }
+
+      // Get the recipient ID
+      final recipientId = delivery['recipient_node_id'] as String;
+
+      // Attempt to send
+      SendResult result;
+      try {
+        result = await sender.sendSos(sos, recipientId);
+      } catch (e) {
+        // Sender threw an exception - treat as failure
+        result = SendResult(success: false, error: e.toString());
+      }
+
+      // Update delivery based on result
+      final currentAttempts = delivery['attempts'] as int;
+      final newAttempts = currentAttempts + 1;
+      final nowStr = nowTime.toIso8601String();
+
+      // Use a transaction to ensure atomic update
+      final db = await _database.database;
+      await db.transaction((txn) async {
+        // Re-read delivery to get latest state
+        final updatedDelivery = await txn.query(
+          'deliveries',
+          where: 'id = ?',
+          whereArgs: [deliveryId],
+        );
+
+        // If delivery doesn't exist or is already successful, skip
+        if (updatedDelivery.isEmpty ||
+            updatedDelivery.first['status'] == DeliveryStatus.success) {
+          return;
+        }
+
+        // Re-check retry eligibility in transaction
+        final currentNextRetryAt = updatedDelivery.first['next_retry_at'] as String?;
+        if (currentNextRetryAt != null) {
+          final scheduledTime = DateTime.parse(currentNextRetryAt);
+          if (scheduledTime.isAfter(nowTime)) {
+            // Not time for retry yet
+            return;
+          }
+        }
+
+        // Increment attempts
+        await txn.update(
+          'deliveries',
+          {
+            'attempts': newAttempts,
+            'last_attempt_at': nowStr,
+          },
+          where: 'id = ?',
+          whereArgs: [deliveryId],
+        );
+
+        // Update status and retry info
+        if (result.success) {
+          // Success: mark as success, clear retry info
+          await txn.update(
+            'deliveries',
+            {
+              'status': DeliveryStatus.success,
+              'next_retry_at': null,
+              'error': null,
+            },
+            where: 'id = ?',
+            whereArgs: [deliveryId],
+          );
+        } else {
+          // Failure: mark as failed, schedule next retry
+          final delay = _calculateNextRetryDelay(newAttempts);
+          final nextRetryTime = nowTime.add(delay);
+
+          await txn.update(
+            'deliveries',
+            {
+              'status': DeliveryStatus.failed,
+              'error': result.error ?? 'Unknown error',
+              'next_retry_at': nextRetryTime.toIso8601String(),
+            },
+            where: 'id = ?',
+            whereArgs: [deliveryId],
+          );
+        }
+      });
+    } finally {
+      // Always release the guard, even on exceptions
+      _processingDeliveries.remove(deliveryId);
+    }
+  }
+
+  /// Helper to mark delivery as failed (for cases where we can't use the full attemptDelivery flow).
+  Future<void> _markDeliveryFailed(
+    int deliveryId,
+    String error, {
+    DateTime? now,
+  }) async {
+    final nowStr = (now ?? DateTime.now().toUtc()).toIso8601String();
+
+    final db = await _database.database;
+    await db.update(
+      'deliveries',
+      {
+        'status': DeliveryStatus.failed,
+        'last_attempt_at': nowStr,
+        'error': error,
+      },
+      where: 'id = ?',
+      whereArgs: [deliveryId],
+    );
   }
 }

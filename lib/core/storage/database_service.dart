@@ -4,7 +4,7 @@ import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart';
 
 /// Database version for migration tracking.
-const int _databaseVersion = 1;
+const int _databaseVersion = 2;
 
 /// Database name.
 const String _databaseName = 'herp_database.db';
@@ -65,6 +65,7 @@ class DatabaseService {
       version: _databaseVersion,
       onConfigure: _onConfigure,
       onCreate: _onCreate,
+      onUpgrade: _onUpgrade,
     );
   }
 
@@ -72,6 +73,14 @@ class DatabaseService {
   Future<void> _onConfigure(Database db) async {
     // Enable foreign key enforcement for SQLite
     await db.execute('PRAGMA foreign_keys = ON');
+  }
+
+  /// Upgrade database schema when version changes.
+  Future<void> _onUpgrade(Database db, int oldVersion, int newVersion) async {
+    // Version 2: Add next_retry_at column to deliveries table
+    if (oldVersion < 2) {
+      await db.execute('ALTER TABLE deliveries ADD COLUMN next_retry_at TEXT');
+    }
   }
 
   /// Create database tables on first creation.
@@ -120,6 +129,7 @@ class DatabaseService {
         attempts INTEGER NOT NULL DEFAULT 0,
         last_attempt_at TEXT,
         error TEXT,
+        next_retry_at TEXT,
         FOREIGN KEY(sos_id) REFERENCES sos(id) ON DELETE CASCADE
       )
     ''');
@@ -400,7 +410,16 @@ class DatabaseService {
     return await getDeliveriesByStatus(DeliveryStatus.pending);
   }
 
-  /// Get failed deliveries.
+  /// Get a delivery record by ID.
+  Future<Map<String, dynamic>?> getDeliveryById(int deliveryId) async {
+    final db = await database;
+    final result = await db.query(
+      'deliveries',
+      where: 'id = ?',
+      whereArgs: [deliveryId],
+    );
+    return result.isEmpty ? null : result.first;
+  }
   Future<List<Map<String, dynamic>>> getFailedDeliveries() async {
     return await getDeliveriesByStatus(DeliveryStatus.failed);
   }
@@ -408,7 +427,7 @@ class DatabaseService {
   /// Increment delivery attempt count.
   Future<int> incrementDeliveryAttempts(int deliveryId) async {
     final db = await database;
-    
+
     // Get current delivery record
     final delivery = await db.query(
       'deliveries',
@@ -506,9 +525,63 @@ class DatabaseService {
             'attempts': 0,
             'last_attempt_at': null,
             'error': null,
+            'next_retry_at': null,
           },
         );
       }
     });
+  }
+
+  /// Update the next_retry_at timestamp for a delivery.
+  ///
+  /// Accepts a nullable timestamp. NULL means no retry time has been scheduled.
+  Future<int> updateDeliveryNextRetryAt(int deliveryId, String? nextRetryAt) async {
+    final db = await database;
+
+    final updates = <String, dynamic>{};
+    if (nextRetryAt != null) {
+      updates['next_retry_at'] = nextRetryAt;
+    } else {
+      updates['next_retry_at'] = null;
+    }
+
+    return await db.update(
+      'deliveries',
+      updates,
+      where: 'id = ?',
+      whereArgs: [deliveryId],
+    );
+  }
+
+  /// Get deliveries that are eligible for retry at the specified time.
+  ///
+  /// Eligibility rules:
+  /// - Pending deliveries with NULL retry time are immediately eligible.
+  /// - Failed deliveries are eligible only if their retry time is non-null and <= now.
+  /// - Failed deliveries with NULL retry time are not eligible.
+  /// - Future-scheduled deliveries are not eligible.
+  /// - Successful deliveries are never eligible.
+  Future<List<Map<String, dynamic>>> getRetryableDeliveries(DateTime now) async {
+    final db = await database;
+    final nowStr = now.toUtc().toIso8601String();
+
+    // Get pending deliveries with NULL retry time (immediately eligible)
+    final pending = await db.query(
+      'deliveries',
+      where: 'status = ? AND next_retry_at IS NULL',
+      whereArgs: [DeliveryStatus.pending],
+      orderBy: 'last_attempt_at ASC',
+    );
+
+    // Get failed deliveries with past or present retry time (not future)
+    final failed = await db.query(
+      'deliveries',
+      where: 'status = ? AND next_retry_at IS NOT NULL AND next_retry_at <= ?',
+      whereArgs: [DeliveryStatus.failed, nowStr],
+      orderBy: 'last_attempt_at ASC',
+    );
+
+    // Combine results (pending first, then failed)
+    return [...pending, ...failed];
   }
 }

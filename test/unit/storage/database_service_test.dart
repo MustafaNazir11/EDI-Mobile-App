@@ -355,14 +355,14 @@ void main() {
     // Use a unique temporary database file path
     final testDbName = 'test_persistence_file_${DateTime.now().millisecondsSinceEpoch}.db';
     final testDbPath = join(await getDatabasesPath(), '..', testDbName);
-    
+
     late DatabaseService persistenceService;
     late DatabaseService reopenService;
-    
+
     try {
       // Create a new instance with the file-based path
       persistenceService = DatabaseService.withPath(testDbPath);
-      
+
       final sos = SosMessage(
         id: 'test-persistence-file',
         originDeviceId: 'device-1',
@@ -371,7 +371,7 @@ void main() {
 
       final payload = sos.encode();
       await persistenceService.insertSos(sos.id, payload, SosStatus.pending);
-      
+
       // Mark an ID as processed
       await persistenceService.markSosIdAsProcessed('test-processed-id');
 
@@ -379,19 +379,19 @@ void main() {
       final retrievedBefore = await persistenceService.getSosById(sos.id);
       expect(retrievedBefore, isNotNull);
       expect(retrievedBefore!['payload'], payload);
-      
+
       final isSeenBefore = await persistenceService.isSosIdSeen('test-processed-id');
       expect(isSeenBefore, true);
 
       // Close the database connection WITHOUT deleting the file
       await persistenceService.closeDatabase();
-      
+
       // Force garbage collection to ensure database is closed
       await Future.delayed(Duration(milliseconds: 100));
 
       // Reopen using the same file path
       reopenService = DatabaseService.withPath(testDbPath);
-      
+
       // Access database to verify it reopens successfully
       final db = await reopenService.database;
       expect(db, isNotNull);
@@ -400,7 +400,7 @@ void main() {
       final retrievedAfter = await reopenService.getSosById(sos.id);
       expect(retrievedAfter, isNotNull);
       expect(retrievedAfter!['payload'], payload);
-      
+
       final isSeenAfter = await reopenService.isSosIdSeen('test-processed-id');
       expect(isSeenAfter, true);
     } finally {
@@ -492,5 +492,387 @@ void main() {
 
     final count = await databaseService.countPendingDeliveries(sos.id);
     expect(count, 2);
+  });
+
+  // ==================== Database Version and Migration ====================
+
+  test('fresh database includes next_retry_at column', () async {
+    final db = await databaseService.database;
+
+    // Query the table info to verify the column exists
+    final tableInfo = await db.rawQuery('PRAGMA table_info(deliveries)');
+
+    final columnNames = tableInfo.map((row) => row['name'] as String).toList();
+    expect(columnNames.contains('next_retry_at'), true);
+  });
+
+  test('previous-version database upgrades successfully', () async {
+    // Create a database with version 1 (old schema)
+    final oldDbPath = join(await getDatabasesPath(), 'test_old_version.db');
+
+    // Delete if exists
+    final oldDbFile = File(oldDbPath);
+    if (await oldDbFile.exists()) {
+      await oldDbFile.delete();
+    }
+
+    // Open database with version 1
+    late Database oldDb;
+    try {
+      oldDb = await openDatabase(
+        oldDbPath,
+        version: 1,
+        onCreate: (db, version) async {
+          // Create old schema without next_retry_at
+          await db.execute('''
+            CREATE TABLE deliveries(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              sos_id TEXT NOT NULL,
+              recipient_node_id TEXT NOT NULL,
+              status TEXT NOT NULL DEFAULT 'pending',
+              attempts INTEGER NOT NULL DEFAULT 0,
+              last_attempt_at TEXT,
+              error TEXT,
+              FOREIGN KEY(sos_id) REFERENCES sos(id) ON DELETE CASCADE
+            )
+          ''');
+
+          // Create sos table for foreign key reference
+          await db.execute('''
+            CREATE TABLE sos(
+              id TEXT PRIMARY KEY,
+              payload TEXT NOT NULL,
+              status TEXT NOT NULL DEFAULT 'pending',
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            )
+          ''');
+        },
+      );
+
+      // Insert a test SOS and delivery with old schema
+      await oldDb.insert(
+        'sos',
+        {
+          'id': 'test-old-sos',
+          'payload': '{"id":"test-old-sos"}',
+          'status': 'pending',
+          'created_at': '2024-01-01T00:00:00.000Z',
+          'updated_at': '2024-01-01T00:00:00.000Z',
+        },
+      );
+
+      final oldDeliveryId = await oldDb.insert(
+        'deliveries',
+        {
+          'sos_id': 'test-old-sos',
+          'recipient_node_id': 'device-2',
+          'status': 'pending',
+          'attempts': 0,
+          'last_attempt_at': null,
+          'error': null,
+        },
+      );
+
+      await oldDb.close();
+
+      // Now open with new version - should trigger upgrade
+      final newService = DatabaseService.withPath(oldDbPath);
+      final newDb = await newService.database;
+
+      // Verify the new column exists
+      final tableInfo = await newDb.rawQuery('PRAGMA table_info(deliveries)');
+      final columnNames = tableInfo.map((row) => row['name'] as String).toList();
+      expect(columnNames.contains('next_retry_at'), true);
+
+      // Verify data survived upgrade
+      final deliveries = await newDb.query('deliveries');
+      expect(deliveries.length, 1);
+      expect(deliveries.first['id'], oldDeliveryId);
+
+      // Verify next_retry_at is NULL for the existing record
+      expect(deliveries.first['next_retry_at'], isNull);
+
+      await newService.closeDatabase();
+    } finally {
+      // Cleanup
+      final testDbFile = File(oldDbPath);
+      if (await testDbFile.exists()) {
+        await testDbFile.delete();
+      }
+    }
+  });
+
+  test('existing SOS records survive migration', () async {
+    // This test uses file-based persistence to verify data survives reload
+    final testDbName = 'test_sos_survival_${DateTime.now().millisecondsSinceEpoch}.db';
+    final testDbPath = join(await getDatabasesPath(), '..', testDbName);
+
+    late DatabaseService service;
+
+    try {
+      service = DatabaseService.withPath(testDbPath);
+
+      final sos = SosMessage(
+        id: 'test-migration-sos',
+        originDeviceId: 'device-1',
+        createdAt: DateTime.utc(2024, 1, 15, 10, 30, 0),
+      );
+
+      await service.insertSos(sos.id, sos.encode(), SosStatus.pending);
+
+      // Close and reopen
+      await service.closeDatabase();
+
+      final reopenedService = DatabaseService.withPath(testDbPath);
+
+      final retrieved = await reopenedService.getSosById(sos.id);
+      expect(retrieved, isNotNull);
+      expect(retrieved!['payload'], sos.encode());
+
+      await reopenedService.closeDatabase();
+    } finally {
+      // Cleanup
+      final testFile = File(testDbPath);
+      if (await testFile.exists()) {
+        try {
+          await testFile.delete();
+        } catch (e) {
+          // Ignore file deletion errors
+        }
+      }
+    }
+  });
+
+  test('existing delivery records retain status and attempt count', () async {
+    // This test uses file-based persistence to verify data survives reload
+    final testDbName = 'test_delivery_survival_${DateTime.now().millisecondsSinceEpoch}.db';
+    final testDbPath = join(await getDatabasesPath(), '..', testDbName);
+
+    late DatabaseService service;
+
+    try {
+      service = DatabaseService.withPath(testDbPath);
+
+      final sos = SosMessage(
+        id: 'test-delivery-survival',
+        originDeviceId: 'device-1',
+        createdAt: DateTime.utc(2024, 1, 15, 10, 30, 0),
+      );
+
+      await service.insertSos(sos.id, sos.encode(), SosStatus.pending);
+      final deliveryId = await service.insertDelivery(
+        sosId: sos.id,
+        recipientNodeId: 'device-2',
+        status: DeliveryStatus.failed,
+      );
+
+      // Increment attempts
+      await service.incrementDeliveryAttempts(deliveryId);
+      await service.incrementDeliveryAttempts(deliveryId);
+
+      // Close and reopen
+      await service.closeDatabase();
+
+      final reopenedService = DatabaseService.withPath(testDbPath);
+
+      final db = await reopenedService.database;
+      final updated = await db.query(
+        'deliveries',
+        where: 'id = ?',
+        whereArgs: [deliveryId],
+      );
+
+      expect(updated.first['status'], DeliveryStatus.failed);
+      expect(updated.first['attempts'], 2);
+
+      await reopenedService.closeDatabase();
+    } finally {
+      // Cleanup
+      final testFile = File(testDbPath);
+      if (await testFile.exists()) {
+        try {
+          await testFile.delete();
+        } catch (e) {
+          // Ignore file deletion errors
+        }
+      }
+    }
+  });
+
+  // ==================== Retryable Deliveries ====================
+
+  test('pending deliveries without retry timestamps are eligible', () async {
+    final sos = SosMessage(
+      id: 'test-pending-eligible',
+      originDeviceId: 'device-1',
+      createdAt: DateTime.utc(2024, 1, 15, 10, 30, 0),
+    );
+
+    await databaseService.insertSos(sos.id, sos.encode(), SosStatus.pending);
+    await databaseService.insertDelivery(
+      sosId: sos.id,
+      recipientNodeId: 'device-2',
+      status: DeliveryStatus.pending,
+    );
+
+    final now = DateTime.utc(2024, 1, 15, 11, 0, 0);
+    final retryable = await databaseService.getRetryableDeliveries(now);
+
+    expect(retryable.length, 1);
+    expect(retryable.first['sos_id'], sos.id);
+    expect(retryable.first['status'], DeliveryStatus.pending);
+  });
+
+  test('failed deliveries with past retry times are eligible', () async {
+    final sos = SosMessage(
+      id: 'test-failed-past-retry',
+      originDeviceId: 'device-1',
+      createdAt: DateTime.utc(2024, 1, 15, 10, 30, 0),
+    );
+
+    await databaseService.insertSos(sos.id, sos.encode(), SosStatus.pending);
+    final deliveryId = await databaseService.insertDelivery(
+      sosId: sos.id,
+      recipientNodeId: 'device-2',
+      status: DeliveryStatus.failed,
+    );
+
+    // Set retry time in the past
+    final pastTime = DateTime.utc(2024, 1, 15, 10, 45, 0).toIso8601String();
+    await databaseService.updateDeliveryNextRetryAt(deliveryId, pastTime);
+
+    final now = DateTime.utc(2024, 1, 15, 11, 0, 0);
+    final retryable = await databaseService.getRetryableDeliveries(now);
+
+    expect(retryable.length, 1);
+    expect(retryable.first['status'], DeliveryStatus.failed);
+  });
+
+  test('failed deliveries with future retry times are excluded', () async {
+    final sos = SosMessage(
+      id: 'test-failed-future-retry',
+      originDeviceId: 'device-1',
+      createdAt: DateTime.utc(2024, 1, 15, 10, 30, 0),
+    );
+
+    await databaseService.insertSos(sos.id, sos.encode(), SosStatus.pending);
+    final deliveryId = await databaseService.insertDelivery(
+      sosId: sos.id,
+      recipientNodeId: 'device-2',
+      status: DeliveryStatus.failed,
+    );
+
+    // Set retry time in the future
+    final futureTime = DateTime.utc(2024, 1, 15, 11, 30, 0).toIso8601String();
+    await databaseService.updateDeliveryNextRetryAt(deliveryId, futureTime);
+
+    final now = DateTime.utc(2024, 1, 15, 11, 0, 0);
+    final retryable = await databaseService.getRetryableDeliveries(now);
+
+    expect(retryable.length, 0);
+  });
+
+  test('failed deliveries with NULL retry times are excluded', () async {
+    final sos = SosMessage(
+      id: 'test-failed-null-retry',
+      originDeviceId: 'device-1',
+      createdAt: DateTime.utc(2024, 1, 15, 10, 30, 0),
+    );
+
+    await databaseService.insertSos(sos.id, sos.encode(), SosStatus.pending);
+    await databaseService.insertDelivery(
+      sosId: sos.id,
+      recipientNodeId: 'device-2',
+      status: DeliveryStatus.failed,
+    );
+
+    final now = DateTime.utc(2024, 1, 15, 11, 0, 0);
+    final retryable = await databaseService.getRetryableDeliveries(now);
+
+    expect(retryable.length, 0);
+  });
+
+  test('successful deliveries are excluded', () async {
+    final sos = SosMessage(
+      id: 'test-success-excluded',
+      originDeviceId: 'device-1',
+      createdAt: DateTime.utc(2024, 1, 15, 10, 30, 0),
+    );
+
+    await databaseService.insertSos(sos.id, sos.encode(), SosStatus.pending);
+    await databaseService.insertDelivery(
+      sosId: sos.id,
+      recipientNodeId: 'device-2',
+      status: DeliveryStatus.success,
+    );
+
+    final now = DateTime.utc(2024, 1, 15, 11, 0, 0);
+    final retryable = await databaseService.getRetryableDeliveries(now);
+
+    expect(retryable.length, 0);
+  });
+
+  // ==================== Update Next Retry At ====================
+
+  test('updating retry time changes no unrelated fields', () async {
+    final sos = SosMessage(
+      id: 'test-update-fields',
+      originDeviceId: 'device-1',
+      createdAt: DateTime.utc(2024, 1, 15, 10, 30, 0),
+    );
+
+    await databaseService.insertSos(sos.id, sos.encode(), SosStatus.pending);
+    final deliveryId = await databaseService.insertDelivery(
+      sosId: sos.id,
+      recipientNodeId: 'device-2',
+      status: DeliveryStatus.pending,
+    );
+
+    final futureTime = DateTime.utc(2024, 1, 15, 11, 30, 0).toIso8601String();
+    await databaseService.updateDeliveryNextRetryAt(deliveryId, futureTime);
+
+    final db = await databaseService.database;
+    final updated = await db.query(
+      'deliveries',
+      where: 'id = ?',
+      whereArgs: [deliveryId],
+    );
+
+    expect(updated.first['status'], DeliveryStatus.pending);
+    expect(updated.first['attempts'], 0);
+    expect(updated.first['last_attempt_at'], isNull);
+    expect(updated.first['error'], isNull);
+    expect(updated.first['next_retry_at'], futureTime);
+  });
+
+  test('clearing retry time with NULL works', () async {
+    final sos = SosMessage(
+      id: 'test-clear-retry',
+      originDeviceId: 'device-1',
+      createdAt: DateTime.utc(2024, 1, 15, 10, 30, 0),
+    );
+
+    await databaseService.insertSos(sos.id, sos.encode(), SosStatus.pending);
+    final deliveryId = await databaseService.insertDelivery(
+      sosId: sos.id,
+      recipientNodeId: 'device-2',
+      status: DeliveryStatus.pending,
+    );
+
+    final futureTime = DateTime.utc(2024, 1, 15, 11, 30, 0).toIso8601String();
+    await databaseService.updateDeliveryNextRetryAt(deliveryId, futureTime);
+
+    // Clear the retry time
+    await databaseService.updateDeliveryNextRetryAt(deliveryId, null);
+
+    final db = await databaseService.database;
+    final updated = await db.query(
+      'deliveries',
+      where: 'id = ?',
+      whereArgs: [deliveryId],
+    );
+
+    expect(updated.first['next_retry_at'], isNull);
   });
 }
