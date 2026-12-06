@@ -584,4 +584,28 @@ class DatabaseService {
     // Combine results (pending first, then failed)
     return [...pending, ...failed];
   }
+
+  /// Get the earliest scheduled retry timestamp for failed deliveries.
+  ///
+  /// Returns null if no future retry is scheduled.
+  /// Only considers failed deliveries with non-null next_retry_at.
+  ///
+  /// [now] is optional and used for testing. When null, uses current time.
+  Future<DateTime?> getNextRetryAt({DateTime? now}) async {
+    final db = await database;
+    final nowTime = now ?? DateTime.now().toUtc();
+    final nowStr = nowTime.toIso8601String();
+
+    final result = await db.rawQuery(
+      'SELECT MIN(next_retry_at) as min_time FROM deliveries '
+      'WHERE next_retry_at IS NOT NULL AND status = ? AND next_retry_at > ?',
+      [DeliveryStatus.failed, nowStr],
+    );
+
+    if (result.isEmpty || result.first['min_time'] == null) {
+      return null;
+    }
+
+    return DateTime.parse(result.first['min_time'] as String);
+  }
 }

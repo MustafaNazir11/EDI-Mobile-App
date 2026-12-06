@@ -875,4 +875,185 @@ void main() {
 
     expect(updated.first['next_retry_at'], isNull);
   });
+
+  // ==================== Next Retry At Timestamp ====================
+
+  test('get next retry at with no scheduled retries', () async {
+    // Add some pending and successful deliveries (not failed)
+    final sos1 = SosMessage(
+      id: 'test-no-retry-1',
+      originDeviceId: 'device-1',
+      createdAt: DateTime.utc(2027, 12, 6, 10, 30, 0),
+    );
+    await databaseService.insertSos(sos1.id, sos1.encode(), SosStatus.pending);
+    await databaseService.insertDelivery(
+      sosId: sos1.id,
+      recipientNodeId: 'device-2',
+      status: DeliveryStatus.pending,
+    );
+
+    final sos2 = SosMessage(
+      id: 'test-no-retry-2',
+      originDeviceId: 'device-1',
+      createdAt: DateTime.utc(2027, 12, 6, 10, 30, 0),
+    );
+    await databaseService.insertSos(sos2.id, sos2.encode(), SosStatus.pending);
+    await databaseService.insertDelivery(
+      sosId: sos2.id,
+      recipientNodeId: 'device-3',
+      status: DeliveryStatus.success,
+    );
+
+    // No scheduled retries - should return null
+    final nextRetry = await databaseService.getNextRetryAt();
+    expect(nextRetry, isNull);
+  });
+
+  test('get next retry at with past retry times', () async {
+    // Add a failed delivery with past retry time
+    final sos = SosMessage(
+      id: 'test-past-retry',
+      originDeviceId: 'device-1',
+      createdAt: DateTime.utc(2027, 12, 6, 10, 30, 0),
+    );
+    await databaseService.insertSos(sos.id, sos.encode(), SosStatus.pending);
+    final deliveryId = await databaseService.insertDelivery(
+      sosId: sos.id,
+      recipientNodeId: 'device-2',
+      status: DeliveryStatus.failed,
+    );
+
+    // Set retry time in the past (relative to our test reference time 10:00:00)
+    // Using 09:00 which is before the reference time
+    final pastTime = DateTime.utc(2027, 12, 6, 9, 0, 0).toIso8601String();
+    await databaseService.updateDeliveryNextRetryAt(deliveryId, pastTime);
+
+    // Past retry times are now filtered out (only future retries returned)
+    // Use the same reference time as test setup (10:00:00 UTC)
+    final testReferenceTime = DateTime.utc(2027, 12, 6, 10, 0, 0);
+    final nextRetry = await databaseService.getNextRetryAt(now: testReferenceTime);
+    expect(nextRetry, isNull);
+  });
+
+  test('get next retry at with future retry times', () async {
+    // Add a failed delivery with future retry time
+    final sos = SosMessage(
+      id: 'test-future-retry',
+      originDeviceId: 'device-1',
+      createdAt: DateTime.utc(2027, 12, 6, 10, 30, 0),
+    );
+    await databaseService.insertSos(sos.id, sos.encode(), SosStatus.pending);
+    final deliveryId = await databaseService.insertDelivery(
+      sosId: sos.id,
+      recipientNodeId: 'device-2',
+      status: DeliveryStatus.failed,
+    );
+
+    // Set retry time in the future
+    final futureTime = DateTime.utc(2027, 12, 6, 11, 30, 0).toIso8601String();
+    await databaseService.updateDeliveryNextRetryAt(deliveryId, futureTime);
+
+    // Use the same reference time as test setup (10:00:00 UTC)
+    final testReferenceTime = DateTime.utc(2027, 12, 6, 10, 0, 0);
+    final nextRetry = await databaseService.getNextRetryAt(now: testReferenceTime);
+    expect(nextRetry, isNotNull);
+    expect(nextRetry!.toIso8601String(), futureTime);
+  });
+
+  test('get next retry at returns earliest of multiple scheduled retries', () async {
+    // Add multiple failed deliveries with different retry times
+    final sos1 = SosMessage(
+      id: 'test-multi-1',
+      originDeviceId: 'device-1',
+      createdAt: DateTime.utc(2027, 12, 6, 10, 30, 0),
+    );
+    await databaseService.insertSos(sos1.id, sos1.encode(), SosStatus.pending);
+    final deliveryId1 = await databaseService.insertDelivery(
+      sosId: sos1.id,
+      recipientNodeId: 'device-2',
+      status: DeliveryStatus.failed,
+    );
+
+    final sos2 = SosMessage(
+      id: 'test-multi-2',
+      originDeviceId: 'device-1',
+      createdAt: DateTime.utc(2027, 12, 6, 10, 30, 0),
+    );
+    await databaseService.insertSos(sos2.id, sos2.encode(), SosStatus.pending);
+    final deliveryId2 = await databaseService.insertDelivery(
+      sosId: sos2.id,
+      recipientNodeId: 'device-3',
+      status: DeliveryStatus.failed,
+    );
+
+    final sos3 = SosMessage(
+      id: 'test-multi-3',
+      originDeviceId: 'device-1',
+      createdAt: DateTime.utc(2027, 12, 6, 10, 30, 0),
+    );
+    await databaseService.insertSos(sos3.id, sos3.encode(), SosStatus.pending);
+    final deliveryId3 = await databaseService.insertDelivery(
+      sosId: sos3.id,
+      recipientNodeId: 'device-4',
+      status: DeliveryStatus.failed,
+    );
+
+    // Set different retry times
+    final futureTime1 = DateTime.utc(2027, 12, 6, 12, 0, 0).toIso8601String();
+    final futureTime2 = DateTime.utc(2027, 12, 6, 10, 45, 0).toIso8601String();
+    final futureTime3 = DateTime.utc(2027, 12, 6, 11, 30, 0).toIso8601String();
+
+    await databaseService.updateDeliveryNextRetryAt(deliveryId1, futureTime1);
+    await databaseService.updateDeliveryNextRetryAt(deliveryId2, futureTime2);
+    await databaseService.updateDeliveryNextRetryAt(deliveryId3, futureTime3);
+
+    // Should return the earliest (10:45)
+    // Use the same reference time as test setup (10:00:00 UTC)
+    final testReferenceTime = DateTime.utc(2027, 12, 6, 10, 0, 0);
+    final nextRetry = await databaseService.getNextRetryAt(now: testReferenceTime);
+    expect(nextRetry, isNotNull);
+    expect(nextRetry!.toIso8601String(), futureTime2);
+  });
+
+  test('get next retry at excludes successful deliveries', () async {
+    // Add a successful delivery with retry time (should be ignored)
+    final sos = SosMessage(
+      id: 'test-success-excluded',
+      originDeviceId: 'device-1',
+      createdAt: DateTime.utc(2024, 1, 15, 10, 30, 0),
+    );
+    await databaseService.insertSos(sos.id, sos.encode(), SosStatus.pending);
+    final deliveryId = await databaseService.insertDelivery(
+      sosId: sos.id,
+      recipientNodeId: 'device-2',
+      status: DeliveryStatus.success,
+    );
+
+    // Set retry time (should be ignored for successful delivery)
+    final futureTime = DateTime.utc(2024, 1, 15, 12, 0, 0).toIso8601String();
+    await databaseService.updateDeliveryNextRetryAt(deliveryId, futureTime);
+
+    // Should return null because successful deliveries are excluded
+    final nextRetry = await databaseService.getNextRetryAt();
+    expect(nextRetry, isNull);
+  });
+
+  test('get next retry at excludes pending deliveries with NULL retry time', () async {
+    // Add a pending delivery (should be ignored)
+    final sos = SosMessage(
+      id: 'test-pending-excluded',
+      originDeviceId: 'device-1',
+      createdAt: DateTime.utc(2024, 1, 15, 10, 30, 0),
+    );
+    await databaseService.insertSos(sos.id, sos.encode(), SosStatus.pending);
+    await databaseService.insertDelivery(
+      sosId: sos.id,
+      recipientNodeId: 'device-2',
+      status: DeliveryStatus.pending,
+    );
+
+    // Should return null because pending deliveries are excluded
+    final nextRetry = await databaseService.getNextRetryAt();
+    expect(nextRetry, isNull);
+  });
 }
