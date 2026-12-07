@@ -4,7 +4,7 @@ import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart';
 
 /// Database version for migration tracking.
-const int _databaseVersion = 2;
+const int _databaseVersion = 4;
 
 /// Database name.
 const String _databaseName = 'herp_database.db';
@@ -26,6 +26,17 @@ class DeliveryStatus {
   static const String pending = 'pending';
   static const String success = 'success';
   static const String failed = 'failed';
+}
+
+/// Backend upload status values.
+class BackendUploadStatus {
+  BackendUploadStatus._();
+
+  static const String pending = 'pending';
+  static const String uploading = 'uploading';
+  static const String uploaded = 'uploaded';
+  static const String failed = 'failed';
+  static const String authRequired = 'auth_required';
 }
 
 /// Database service for persistent SOS storage, duplicate prevention, and delivery tracking.
@@ -58,7 +69,8 @@ class DatabaseService {
 
   /// Initialize the database and create tables.
   Future<Database> _initDatabase() async {
-    final path = _testDatabasePath ?? join(await getDatabasesPath(), _databaseName);
+    final path =
+        _testDatabasePath ?? join(await getDatabasesPath(), _databaseName);
 
     return await openDatabase(
       path,
@@ -80,6 +92,45 @@ class DatabaseService {
     // Version 2: Add next_retry_at column to deliveries table
     if (oldVersion < 2) {
       await db.execute('ALTER TABLE deliveries ADD COLUMN next_retry_at TEXT');
+    }
+    // Version 3: Add backend_incident_id column to sos table
+    if (oldVersion < 3) {
+      await db.execute('ALTER TABLE sos ADD COLUMN backend_incident_id TEXT');
+    }
+    // Version 4: Create dedicated backend_uploads table
+    if (oldVersion < 4) {
+      await db.execute('''
+        CREATE TABLE backend_uploads(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          sos_id TEXT NOT NULL UNIQUE,
+          status TEXT NOT NULL DEFAULT '${BackendUploadStatus.pending}',
+          backend_incident_id TEXT,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          last_attempt_at TEXT,
+          next_retry_at TEXT,
+          last_error TEXT,
+          FOREIGN KEY(sos_id) REFERENCES sos(id) ON DELETE CASCADE
+        )
+      ''');
+      // Create indexes
+      await db.execute('''
+        CREATE INDEX idx_backend_uploads_status ON backend_uploads(status)
+      ''');
+      await db.execute('''
+        CREATE INDEX idx_backend_uploads_next_retry_at ON backend_uploads(next_retry_at)
+      ''');
+      // Migrate existing backend_incident_id values to new table
+      // SOS without backend_incident_id get pending status
+      // SOS with backend_incident_id get uploaded status
+      await db.execute('''
+        INSERT INTO backend_uploads (sos_id, status, backend_incident_id, attempts, last_attempt_at)
+        SELECT id, 
+               CASE WHEN backend_incident_id IS NULL THEN '${BackendUploadStatus.pending}' ELSE '${BackendUploadStatus.uploaded}' END,
+               backend_incident_id,
+               0,
+               NULL
+        FROM sos
+      ''');
     }
   }
 
@@ -143,11 +194,37 @@ class DatabaseService {
     await db.execute('''
       CREATE INDEX idx_deliveries_status ON deliveries(status)
     ''');
+
+    // Backend uploads table
+    await db.execute('''
+      CREATE TABLE backend_uploads(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        sos_id TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL DEFAULT '${BackendUploadStatus.pending}',
+        backend_incident_id TEXT,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_attempt_at TEXT,
+        next_retry_at TEXT,
+        last_error TEXT,
+        FOREIGN KEY(sos_id) REFERENCES sos(id) ON DELETE CASCADE
+      )
+    ''');
+
+    // Index for backend_uploads status
+    await db.execute('''
+      CREATE INDEX idx_backend_uploads_status ON backend_uploads(status)
+    ''');
+
+    // Index for backend_uploads next_retry_at
+    await db.execute('''
+      CREATE INDEX idx_backend_uploads_next_retry_at ON backend_uploads(next_retry_at)
+    ''');
   }
 
   /// Reset the database (for testing).
   Future<void> resetDatabase() async {
-    final path = _testDatabasePath ?? join(await getDatabasesPath(), _databaseName);
+    final path =
+        _testDatabasePath ?? join(await getDatabasesPath(), _databaseName);
     try {
       await deleteDatabase(path);
     } on DatabaseException {
@@ -165,6 +242,13 @@ class DatabaseService {
     }
   }
 
+  /// Reset the database instance for testing.
+  /// Use this to force reinitialization with a new path.
+  Future<void> resetInstance() async {
+    await closeDatabase();
+    _testDatabasePath = null;
+  }
+
   // ==================== SOS Operations ====================
 
   /// Insert an SOS record.
@@ -175,17 +259,13 @@ class DatabaseService {
     final now = DateTime.now().toUtc().toIso8601String();
 
     try {
-      await db.insert(
-        'sos',
-        {
-          'id': id,
-          'payload': payload,
-          'status': status,
-          'created_at': now,
-          'updated_at': now,
-        },
-        conflictAlgorithm: ConflictAlgorithm.fail,
-      );
+      await db.insert('sos', {
+        'id': id,
+        'payload': payload,
+        'status': status,
+        'created_at': now,
+        'updated_at': now,
+      }, conflictAlgorithm: ConflictAlgorithm.fail);
       return true;
     } on DatabaseException catch (e) {
       if (e.toString().contains('UNIQUE')) {
@@ -204,17 +284,13 @@ class DatabaseService {
     final now = DateTime.now().toUtc().toIso8601String();
 
     try {
-      await db.insert(
-        'sos',
-        {
-          'id': id,
-          'payload': payload,
-          'status': SosStatus.pending,
-          'created_at': now,
-          'updated_at': now,
-        },
-        conflictAlgorithm: ConflictAlgorithm.fail,
-      );
+      await db.insert('sos', {
+        'id': id,
+        'payload': payload,
+        'status': SosStatus.pending,
+        'created_at': now,
+        'updated_at': now,
+      }, conflictAlgorithm: ConflictAlgorithm.fail);
       return true;
     } on DatabaseException catch (e) {
       // Check for unique constraint violation
@@ -229,11 +305,7 @@ class DatabaseService {
   /// Get an SOS by ID.
   Future<Map<String, dynamic>?> getSosById(String id) async {
     final db = await database;
-    final result = await db.query(
-      'sos',
-      where: 'id = ?',
-      whereArgs: [id],
-    );
+    final result = await db.query('sos', where: 'id = ?', whereArgs: [id]);
     return result.isEmpty ? null : result.first;
   }
 
@@ -256,10 +328,7 @@ class DatabaseService {
   /// Get all SOS messages regardless of status.
   Future<List<Map<String, dynamic>>> getAllSos() async {
     final db = await database;
-    return await db.query(
-      'sos',
-      orderBy: 'created_at ASC',
-    );
+    return await db.query('sos', orderBy: 'created_at ASC');
   }
 
   /// Update SOS status.
@@ -269,10 +338,7 @@ class DatabaseService {
 
     return await db.update(
       'sos',
-      {
-        'status': status,
-        'updated_at': now,
-      },
+      {'status': status, 'updated_at': now},
       where: 'id = ?',
       whereArgs: [id],
     );
@@ -281,11 +347,7 @@ class DatabaseService {
   /// Delete an SOS by ID.
   Future<int> deleteSos(String id) async {
     final db = await database;
-    return await db.delete(
-      'sos',
-      where: 'id = ?',
-      whereArgs: [id],
-    );
+    return await db.delete('sos', where: 'id = ?', whereArgs: [id]);
   }
 
   /// Count SOS messages by status.
@@ -318,24 +380,16 @@ class DatabaseService {
     final db = await database;
     final now = DateTime.now().toUtc().toIso8601String();
 
-    return await db.insert(
-      'seen_ids',
-      {
-        'sos_id': sosId,
-        'processed_at': now,
-      },
-      conflictAlgorithm: ConflictAlgorithm.fail,
-    );
+    return await db.insert('seen_ids', {
+      'sos_id': sosId,
+      'processed_at': now,
+    }, conflictAlgorithm: ConflictAlgorithm.fail);
   }
 
   /// Remove a processed SOS ID.
   Future<int> removeProcessedId(String sosId) async {
     final db = await database;
-    return await db.delete(
-      'seen_ids',
-      where: 'sos_id = ?',
-      whereArgs: [sosId],
-    );
+    return await db.delete('seen_ids', where: 'sos_id = ?', whereArgs: [sosId]);
   }
 
   /// Get all processed SOS IDs.
@@ -355,17 +409,14 @@ class DatabaseService {
     required String status,
   }) async {
     final db = await database;
-    return await db.insert(
-      'deliveries',
-      {
-        'sos_id': sosId,
-        'recipient_node_id': recipientNodeId,
-        'status': status,
-        'attempts': 0,
-        'last_attempt_at': null,
-        'error': null,
-      },
-    );
+    return await db.insert('deliveries', {
+      'sos_id': sosId,
+      'recipient_node_id': recipientNodeId,
+      'status': status,
+      'attempts': 0,
+      'last_attempt_at': null,
+      'error': null,
+    });
   }
 
   /// Update a delivery record.
@@ -395,7 +446,9 @@ class DatabaseService {
   }
 
   /// Get deliveries by status.
-  Future<List<Map<String, dynamic>>> getDeliveriesByStatus(String status) async {
+  Future<List<Map<String, dynamic>>> getDeliveriesByStatus(
+    String status,
+  ) async {
     final db = await database;
     return await db.query(
       'deliveries',
@@ -420,6 +473,7 @@ class DatabaseService {
     );
     return result.isEmpty ? null : result.first;
   }
+
   Future<List<Map<String, dynamic>>> getFailedDeliveries() async {
     return await getDeliveriesByStatus(DeliveryStatus.failed);
   }
@@ -443,10 +497,7 @@ class DatabaseService {
 
     return await db.update(
       'deliveries',
-      {
-        'attempts': newAttempts,
-        'last_attempt_at': now,
-      },
+      {'attempts': newAttempts, 'last_attempt_at': now},
       where: 'id = ?',
       whereArgs: [deliveryId],
     );
@@ -455,11 +506,7 @@ class DatabaseService {
   /// Delete a delivery record.
   Future<int> deleteDelivery(int id) async {
     final db = await database;
-    return await db.delete(
-      'deliveries',
-      where: 'id = ?',
-      whereArgs: [id],
-    );
+    return await db.delete('deliveries', where: 'id = ?', whereArgs: [id]);
   }
 
   /// Count pending deliveries for an SOS.
@@ -483,22 +530,21 @@ class DatabaseService {
 
     await db.transaction((txn) async {
       // Insert SOS
-      await txn.insert(
-        'sos',
-        {
-          'id': id,
-          'payload': payload,
-          'status': SosStatus.pending,
-          'created_at': now,
-          'updated_at': now,
-        },
-        conflictAlgorithm: ConflictAlgorithm.fail,
-      );
+      await txn.insert('sos', {
+        'id': id,
+        'payload': payload,
+        'status': SosStatus.pending,
+        'created_at': now,
+        'updated_at': now,
+      }, conflictAlgorithm: ConflictAlgorithm.fail);
     });
   }
 
   /// Mark SOS as forwarded and create delivery records in a transaction.
-  Future<void> forwardSosInTransaction(String sosId, List<String> recipientNodeIds) async {
+  Future<void> forwardSosInTransaction(
+    String sosId,
+    List<String> recipientNodeIds,
+  ) async {
     final db = await database;
     final now = DateTime.now().toUtc().toIso8601String();
 
@@ -506,28 +552,22 @@ class DatabaseService {
       // Update SOS status
       await txn.update(
         'sos',
-        {
-          'status': SosStatus.forwarded,
-          'updated_at': now,
-        },
+        {'status': SosStatus.forwarded, 'updated_at': now},
         where: 'id = ?',
         whereArgs: [sosId],
       );
 
       // Insert delivery records
       for (final nodeId in recipientNodeIds) {
-        await txn.insert(
-          'deliveries',
-          {
-            'sos_id': sosId,
-            'recipient_node_id': nodeId,
-            'status': DeliveryStatus.pending,
-            'attempts': 0,
-            'last_attempt_at': null,
-            'error': null,
-            'next_retry_at': null,
-          },
-        );
+        await txn.insert('deliveries', {
+          'sos_id': sosId,
+          'recipient_node_id': nodeId,
+          'status': DeliveryStatus.pending,
+          'attempts': 0,
+          'last_attempt_at': null,
+          'error': null,
+          'next_retry_at': null,
+        });
       }
     });
   }
@@ -535,7 +575,10 @@ class DatabaseService {
   /// Update the next_retry_at timestamp for a delivery.
   ///
   /// Accepts a nullable timestamp. NULL means no retry time has been scheduled.
-  Future<int> updateDeliveryNextRetryAt(int deliveryId, String? nextRetryAt) async {
+  Future<int> updateDeliveryNextRetryAt(
+    int deliveryId,
+    String? nextRetryAt,
+  ) async {
     final db = await database;
 
     final updates = <String, dynamic>{};
@@ -561,7 +604,9 @@ class DatabaseService {
   /// - Failed deliveries with NULL retry time are not eligible.
   /// - Future-scheduled deliveries are not eligible.
   /// - Successful deliveries are never eligible.
-  Future<List<Map<String, dynamic>>> getRetryableDeliveries(DateTime now) async {
+  Future<List<Map<String, dynamic>>> getRetryableDeliveries(
+    DateTime now,
+  ) async {
     final db = await database;
     final nowStr = now.toUtc().toIso8601String();
 
@@ -607,5 +652,248 @@ class DatabaseService {
     }
 
     return DateTime.parse(result.first['min_time'] as String);
+  }
+
+  /// Update the backend_incident_id for an SOS.
+  ///
+  /// Stores the backend-generated incident ID for tracking uploaded SOS messages.
+  Future<int> updateSosBackendIncidentId(
+    String sosId,
+    String? backendIncidentId,
+  ) async {
+    final db = await database;
+
+    final updates = <String, dynamic>{};
+    if (backendIncidentId != null) {
+      updates['backend_incident_id'] = backendIncidentId;
+    } else {
+      updates['backend_incident_id'] = null;
+    }
+
+    return await db.update('sos', updates, where: 'id = ?', whereArgs: [sosId]);
+  }
+
+  /// Get the backend_incident_id for an SOS.
+  ///
+  /// Returns null if the SOS has not been uploaded to the backend.
+  Future<String?> getSosBackendIncidentId(String sosId) async {
+    final db = await database;
+    final result = await db.query(
+      'sos',
+      columns: ['backend_incident_id'],
+      where: 'id = ?',
+      whereArgs: [sosId],
+    );
+
+    if (result.isEmpty) {
+      return null;
+    }
+
+    return result.first['backend_incident_id'] as String?;
+  }
+
+  /// Create or update a backend upload record.
+  Future<int> upsertBackendUploadRecord({
+    required String sosId,
+    required String status,
+    String? backendIncidentId,
+    int attempts = 0,
+    String? lastAttemptAt,
+    String? nextRetryAt,
+    String? lastError,
+  }) async {
+    final db = await database;
+
+    // First check if record exists
+    final existing = await db.query(
+      'backend_uploads',
+      where: 'sos_id = ?',
+      whereArgs: [sosId],
+    );
+
+    if (existing.isEmpty) {
+      // Insert new record
+      return await db.insert('backend_uploads', {
+        'sos_id': sosId,
+        'status': status,
+        'backend_incident_id': backendIncidentId,
+        'attempts': attempts,
+        'last_attempt_at': lastAttemptAt,
+        'next_retry_at': nextRetryAt,
+        'last_error': lastError,
+      });
+    } else {
+      // Update existing record
+      final updates = <String, dynamic>{'status': status};
+
+      if (backendIncidentId != null) {
+        updates['backend_incident_id'] = backendIncidentId;
+      }
+      updates['attempts'] = attempts;
+      if (lastAttemptAt != null) {
+        updates['last_attempt_at'] = lastAttemptAt;
+      }
+      if (nextRetryAt != null) {
+        updates['next_retry_at'] = nextRetryAt;
+      }
+      if (lastError != null) {
+        updates['last_error'] = lastError;
+      }
+
+      return await db.update(
+        'backend_uploads',
+        updates,
+        where: 'sos_id = ?',
+        whereArgs: [sosId],
+      );
+    }
+  }
+
+  /// Get a backend upload record by SOS ID.
+  Future<Map<String, dynamic>?> getBackendUploadBySosId(String sosId) async {
+    final db = await database;
+    final result = await db.query(
+      'backend_uploads',
+      where: 'sos_id = ?',
+      whereArgs: [sosId],
+    );
+
+    return result.isEmpty ? null : result.first;
+  }
+
+  /// Update the status of a backend upload record.
+  Future<int> updateBackendUploadStatus(
+    String sosId,
+    String status, {
+    String? backendIncidentId,
+    int? attempts,
+    String? lastAttemptAt,
+    String? nextRetryAt,
+    String? lastError,
+  }) async {
+    final db = await database;
+
+    final updates = <String, dynamic>{'status': status};
+
+    if (backendIncidentId != null) {
+      updates['backend_incident_id'] = backendIncidentId;
+    }
+    if (attempts != null) {
+      updates['attempts'] = attempts;
+    }
+    if (lastAttemptAt != null) {
+      updates['last_attempt_at'] = lastAttemptAt;
+    }
+    if (nextRetryAt != null) {
+      updates['next_retry_at'] = nextRetryAt;
+    }
+    if (lastError != null) {
+      updates['last_error'] = lastError;
+    }
+
+    return await db.update(
+      'backend_uploads',
+      updates,
+      where: 'sos_id = ?',
+      whereArgs: [sosId],
+    );
+  }
+
+  /// Get the next scheduled retry time for any pending upload.
+  Future<DateTime?> getNextBackendUploadRetryAt({DateTime? now}) async {
+    final db = await database;
+    final nowTime = now ?? DateTime.now().toUtc();
+    final nowStr = nowTime.toIso8601String();
+
+    final result = await db.rawQuery(
+      'SELECT MIN(next_retry_at) as min_time FROM backend_uploads '
+      'WHERE next_retry_at IS NOT NULL AND status IN (?, ?) AND next_retry_at > ?',
+      [BackendUploadStatus.pending, BackendUploadStatus.failed, nowStr],
+    );
+
+    if (result.isEmpty || result.first['min_time'] == null) {
+      return null;
+    }
+
+    return DateTime.parse(result.first['min_time'] as String);
+  }
+
+  /// Get all backend upload records (for debugging).
+  Future<List<Map<String, dynamic>>> getAllBackendUploads() async {
+    final db = await database;
+    return await db.query('backend_uploads');
+  }
+
+  /// Get backend upload records that are eligible for retry at the specified time.
+  Future<List<Map<String, dynamic>>> getRetryableBackendUploads(
+    DateTime now,
+  ) async {
+    final db = await database;
+    final nowStr = now.toUtc().toIso8601String();
+
+    // Get pending uploads (immediately eligible)
+    final pending = await db.query(
+      'backend_uploads',
+      where: 'status = ? AND next_retry_at IS NULL',
+      whereArgs: [BackendUploadStatus.pending],
+    );
+
+    // Get failed uploads with past or present retry time (not future)
+    final failed = await db.query(
+      'backend_uploads',
+      where: 'status = ? AND next_retry_at IS NOT NULL AND next_retry_at <= ?',
+      whereArgs: [BackendUploadStatus.failed, nowStr],
+    );
+
+    // Get uploading uploads (recoverable after timeout)
+    final uploading = await db.query(
+      'backend_uploads',
+      where: 'status = ?',
+      whereArgs: [BackendUploadStatus.uploading],
+    );
+
+    // Combine results
+    return [...pending, ...failed, ...uploading];
+  }
+
+  /// Mark a backend upload as failed with retry scheduling.
+  /// Returns the number of records updated.
+  Future<int> markBackendUploadFailedWithRetry(
+    String sosId,
+    String error,
+    int attemptCount,
+    DateTime nextRetryAt,
+  ) async {
+    final db = await database;
+    final now = DateTime.now().toUtc().toIso8601String();
+
+    // Check if record exists
+    final existing = await db.query(
+      'backend_uploads',
+      where: 'sos_id = ?',
+      whereArgs: [sosId],
+    );
+
+    final updates = <String, dynamic>{
+      'status': BackendUploadStatus.failed,
+      'last_attempt_at': now,
+      'attempts': attemptCount,
+      'last_error': error,
+      'next_retry_at': nextRetryAt.toUtc().toIso8601String(),
+    };
+
+    if (existing.isEmpty) {
+      // Insert new record
+      updates['sos_id'] = sosId;
+      return await db.insert('backend_uploads', updates);
+    } else {
+      // Update existing record
+      return await db.update(
+        'backend_uploads',
+        updates,
+        where: 'sos_id = ?',
+        whereArgs: [sosId],
+      );
+    }
   }
 }

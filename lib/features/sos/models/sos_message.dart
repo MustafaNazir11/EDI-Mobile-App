@@ -1,4 +1,3 @@
-
 import 'dart:convert';
 
 class SosMessage {
@@ -10,7 +9,10 @@ class SosMessage {
   final List<String> route;
   final int maxHops;
 
-  const SosMessage({
+  // Backend synchronization
+  String? backendIncidentId;
+
+  SosMessage({
     required this.id,
     required this.originDeviceId,
     required this.createdAt,
@@ -18,7 +20,30 @@ class SosMessage {
     this.longitude,
     this.route = const [],
     this.maxHops = 10,
+    this.backendIncidentId,
   });
+
+  // Create a copy with updated backendIncidentId
+  SosMessage copyWithBackendId(String? backendIncidentId) {
+    return SosMessage(
+      id: id,
+      originDeviceId: originDeviceId,
+      createdAt: createdAt,
+      latitude: latitude,
+      longitude: longitude,
+      route: route,
+      maxHops: maxHops,
+      backendIncidentId: backendIncidentId,
+    );
+  }
+
+  // For JSON encoding/decoding (backend ID not persisted in JSON)
+  factory SosMessage.emptyWithId(String id) => SosMessage(
+    id: id,
+    originDeviceId: '',
+    createdAt: DateTime.now().toUtc(),
+    maxHops: 10,
+  );
 
   int get hopCount => route.length;
 
@@ -46,15 +71,15 @@ class SosMessage {
   }
 
   Map<String, dynamic> toJson() => {
-        'id': id,
-        'originDeviceId': originDeviceId,
-        'createdAt': createdAt.toUtc().toIso8601String(),
-        'latitude': latitude,
-        'longitude': longitude,
-        'route': route,
-        'hopCount': hopCount,
-        'maxHops': maxHops,
-      };
+    'id': id,
+    'originDeviceId': originDeviceId,
+    'createdAt': createdAt.toUtc().toIso8601String(),
+    'latitude': latitude,
+    'longitude': longitude,
+    'route': route,
+    'hopCount': hopCount,
+    'maxHops': maxHops,
+  };
 
   String encode() => jsonEncode(toJson());
 
@@ -71,8 +96,6 @@ class SosMessage {
   }
 
   factory SosMessage.decode(String data) {
-    return SosMessage.fromJson(
-      jsonDecode(data) as Map<String, dynamic>,
-    );
+    return SosMessage.fromJson(jsonDecode(data) as Map<String, dynamic>);
   }
 }

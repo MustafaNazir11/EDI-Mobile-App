@@ -38,21 +38,27 @@ class SosRepository {
   /// Returns a list of decoded SosMessages ordered by creation time.
   Future<List<SosMessage>> getAllSos() async {
     final dbRecords = await _database.getAllSos();
-    return dbRecords.map((record) => SosMessage.decode(record['payload'] as String)).toList();
+    return dbRecords
+        .map((record) => SosMessage.decode(record['payload'] as String))
+        .toList();
   }
 
   /// Get SOS messages by status.
   /// Returns a list of decoded SosMessages with the given status.
   Future<List<SosMessage>> getSosByStatus(String status) async {
     final dbRecords = await _database.getSosByStatus(status);
-    return dbRecords.map((record) => SosMessage.decode(record['payload'] as String)).toList();
+    return dbRecords
+        .map((record) => SosMessage.decode(record['payload'] as String))
+        .toList();
   }
 
   /// Get all pending SOS messages.
   /// Returns a list of decoded SosMessages with 'pending' status.
   Future<List<SosMessage>> getPendingSos() async {
     final dbRecords = await _database.getPendingSos();
-    return dbRecords.map((record) => SosMessage.decode(record['payload'] as String)).toList();
+    return dbRecords
+        .map((record) => SosMessage.decode(record['payload'] as String))
+        .toList();
   }
 
   /// Update an SOS message's status.
@@ -83,5 +89,270 @@ class SosRepository {
   /// Returns a list of SOS IDs that have been marked as processed.
   Future<List<String>> getProcessedSosIds() async {
     return await _database.getProcessedSosIds();
+  }
+
+  /// Get all SOS messages eligible for backend upload.
+  ///
+  /// Eligibility is determined exclusively by backend upload state:
+  /// - SOS with no backend upload record (pending upload)
+  /// - SOS with failed upload (retryable)
+  /// - SOS with uploading state from interrupted session (recoverable)
+  ///
+  /// Excludes SOS that have been successfully uploaded or are auth_required.
+  Future<List<SosMessage>> getPendingUploadSos() async {
+    final db = await _database.database;
+    final dbRecords = await db.rawQuery('''
+      SELECT s.* FROM sos s
+      LEFT JOIN backend_uploads bu ON s.id = bu.sos_id
+      WHERE bu.id IS NULL 
+         OR bu.status IN ('${BackendUploadStatus.pending}', 
+                         '${BackendUploadStatus.uploading}', 
+                         '${BackendUploadStatus.failed}')
+      ORDER BY s.created_at ASC
+    ''');
+    return dbRecords
+        .map((record) => SosMessage.decode(record['payload'] as String))
+        .toList();
+  }
+
+  /// Get an SOS message by ID with backend upload status.
+  /// Returns the decoded SosMessage or null if not found.
+  Future<SosMessage?> getSosWithBackendUpload(String id) async {
+    final db = await _database.database;
+    final result = await db.rawQuery(
+      '''
+      SELECT s.*, bu.status, bu.backend_incident_id, bu.attempts, bu.last_attempt_at, bu.next_retry_at, bu.last_error
+      FROM sos s
+      LEFT JOIN backend_uploads bu ON s.id = bu.sos_id
+      WHERE s.id = ?
+    ''',
+      [id],
+    );
+
+    if (result.isEmpty) return null;
+
+    final payload = SosMessage.decode(result.first['payload'] as String);
+    payload.backendIncidentId = result.first['backend_incident_id'] as String?;
+    return payload;
+  }
+
+  /// Create or update a backend upload record.
+  /// Returns the database ID of the upload record.
+  Future<int> upsertBackendUploadRecord({
+    required String sosId,
+    required String status,
+    String? backendIncidentId,
+    int attempts = 0,
+    String? lastAttemptAt,
+    String? nextRetryAt,
+    String? lastError,
+  }) async {
+    return await _database.upsertBackendUploadRecord(
+      sosId: sosId,
+      status: status,
+      backendIncidentId: backendIncidentId,
+      attempts: attempts,
+      lastAttemptAt: lastAttemptAt,
+      nextRetryAt: nextRetryAt,
+      lastError: lastError,
+    );
+  }
+
+  /// Get a backend upload record by SOS ID.
+  Future<Map<String, dynamic>?> getBackendUploadBySosId(String sosId) async {
+    return await _database.getBackendUploadBySosId(sosId);
+  }
+
+  /// Get all backend upload records (for debugging).
+  Future<List<Map<String, dynamic>>> getAllBackendUploads() async {
+    return await _database.getAllBackendUploads();
+  }
+
+  /// Update an SOS message's backend_incident_id.
+  /// Returns the number of records updated.
+  Future<int> updateSosBackendIncidentId(
+    String id,
+    String? backendIncidentId,
+  ) async {
+    return await _database.updateSosBackendIncidentId(id, backendIncidentId);
+  }
+
+  /// Mark an SOS as uploaded to the backend.
+  /// Returns the number of records updated.
+  Future<int> markSosUploaded(String id) async {
+    return await _database.updateSosStatus(id, SosStatus.uploaded);
+  }
+
+  /// Mark an SOS upload as failed (for retry purposes).
+  /// Returns the number of records updated.
+  Future<int> markSosUploadFailed(String id) async {
+    return await _database.updateSosStatus(id, SosStatus.pending);
+  }
+
+  /// Mark a backend upload record as auth_required.
+  /// Use this when authentication fails and we want to pause retries.
+  Future<int> markBackendUploadAuthRequired(String sosId) async {
+    return await _database.updateBackendUploadStatus(
+      sosId,
+      BackendUploadStatus.authRequired,
+    );
+  }
+
+  /// Get the next scheduled retry time for any pending upload.
+  /// Returns null if no future retries are scheduled.
+  Future<DateTime?> getNextBackendUploadRetryAt({DateTime? now}) async {
+    return await _database.getNextBackendUploadRetryAt(now: now);
+  }
+
+  /// Get backend upload records that are eligible for retry at the specified time.
+  Future<List<Map<String, dynamic>>> getRetryableBackendUploads(
+    DateTime now,
+  ) async {
+    return await _database.getRetryableBackendUploads(now);
+  }
+
+  /// Mark a backend upload as permanent failure (400/422).
+  /// These should not be retried automatically.
+  Future<int> markBackendUploadPermanentFailure(
+    String sosId,
+    String error,
+  ) async {
+    final db = await _database.database;
+    final now = DateTime.now().toUtc().toIso8601String();
+
+    // Check if record exists
+    final existing = await db.query(
+      'backend_uploads',
+      where: 'sos_id = ?',
+      whereArgs: [sosId],
+    );
+
+    final updates = <String, dynamic>{
+      'status': BackendUploadStatus.failed,
+      'last_attempt_at': now,
+      'last_error': error,
+      'next_retry_at': null, // No retry for permanent failures
+    };
+
+    if (existing.isEmpty) {
+      // Insert new record
+      updates['sos_id'] = sosId;
+      updates['attempts'] = 1;
+      return await db.insert('backend_uploads', updates);
+    } else {
+      // Update existing record
+      return await db.update(
+        'backend_uploads',
+        updates,
+        where: 'sos_id = ?',
+        whereArgs: [sosId],
+      );
+    }
+  }
+
+  /// Mark a backend upload as uploading (in progress).
+  Future<int> markBackendUploadUploading(String sosId) async {
+    final db = await _database.database;
+    final now = DateTime.now().toUtc().toIso8601String();
+
+    return await db.update(
+      'backend_uploads',
+      {'status': BackendUploadStatus.uploading, 'last_attempt_at': now},
+      where: 'sos_id = ?',
+      whereArgs: [sosId],
+    );
+  }
+
+  /// Clear uploading status for a backend upload (e.g., after timeout).
+  Future<int> clearBackendUploadUploading(String sosId) async {
+    final db = await _database.database;
+
+    return await db.update(
+      'backend_uploads',
+      {'status': BackendUploadStatus.pending},
+      where: 'sos_id = ? AND status = ?',
+      whereArgs: [sosId, BackendUploadStatus.uploading],
+    );
+  }
+
+  /// Mark a backend upload as succeeded.
+  /// Returns the number of records updated.
+  Future<int> markBackendUploadSucceeded(
+    String sosId,
+    String backendIncidentId,
+  ) async {
+    final db = await _database.database;
+    final now = DateTime.now().toUtc().toIso8601String();
+
+    // Check if record exists
+    final existing = await db.query(
+      'backend_uploads',
+      where: 'sos_id = ?',
+      whereArgs: [sosId],
+    );
+
+    final updates = <String, dynamic>{
+      'status': BackendUploadStatus.uploaded,
+      'backend_incident_id': backendIncidentId,
+      'attempts': 1,
+      'last_attempt_at': now,
+      'next_retry_at': null,
+      'last_error': null,
+    };
+
+    if (existing.isEmpty) {
+      // Insert new record
+      updates['sos_id'] = sosId;
+      return await db.insert('backend_uploads', updates);
+    } else {
+      // Update existing record
+      return await db.update(
+        'backend_uploads',
+        updates,
+        where: 'sos_id = ?',
+        whereArgs: [sosId],
+      );
+    }
+  }
+
+  /// Mark a backend upload as failed with retry scheduling.
+  /// Returns the number of records updated.
+  Future<int> markBackendUploadFailedWithRetry(
+    String sosId,
+    String error,
+    int attemptCount,
+    DateTime nextRetryAt,
+  ) async {
+    final db = await _database.database;
+    final now = DateTime.now().toUtc().toIso8601String();
+
+    // Check if record exists
+    final existing = await db.query(
+      'backend_uploads',
+      where: 'sos_id = ?',
+      whereArgs: [sosId],
+    );
+
+    final updates = <String, dynamic>{
+      'status': BackendUploadStatus.failed,
+      'last_attempt_at': now,
+      'attempts': attemptCount,
+      'last_error': error,
+      'next_retry_at': nextRetryAt.toIso8601String(),
+    };
+
+    if (existing.isEmpty) {
+      // Insert new record
+      updates['sos_id'] = sosId;
+      return await db.insert('backend_uploads', updates);
+    } else {
+      // Update existing record
+      return await db.update(
+        'backend_uploads',
+        updates,
+        where: 'sos_id = ?',
+        whereArgs: [sosId],
+      );
+    }
   }
 }
