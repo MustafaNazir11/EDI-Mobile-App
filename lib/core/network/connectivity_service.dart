@@ -44,10 +44,12 @@ class DefaultInternetChecker implements InternetChecker {
   @override
   Future<bool> checkInternetReachability() async {
     try {
-      final response = await http.head(
-        Uri.parse('https://www.google.com/generate_204'),
-        headers: {'Cache-Control': 'no-cache'},
-      ).timeout(const Duration(seconds: 5));
+      final response = await http
+          .head(
+            Uri.parse('https://www.google.com/generate_204'),
+            headers: {'Cache-Control': 'no-cache'},
+          )
+          .timeout(const Duration(seconds: 5));
 
       return response.statusCode == 204;
     } catch (e) {
@@ -61,10 +63,12 @@ class ConnectivityService {
   ConnectivityService._privateConstructor({
     ConnectivityChecker? connectivityChecker,
     InternetChecker? internetChecker,
-  })   : _connectivityChecker = connectivityChecker ?? DefaultConnectivityChecker(),
-        _internetChecker = internetChecker ?? DefaultInternetChecker();
+  }) : _connectivityChecker =
+           connectivityChecker ?? DefaultConnectivityChecker(),
+       _internetChecker = internetChecker ?? DefaultInternetChecker();
 
-  static final ConnectivityService instance = ConnectivityService._privateConstructor();
+  static final ConnectivityService instance =
+      ConnectivityService._privateConstructor();
 
   /// Factory constructor for testing with mocks.
   factory ConnectivityService.test({
@@ -98,7 +102,9 @@ class ConnectivityService {
     await _checkConnectivity();
 
     // Listen for connectivity changes
-    await _connectivityChecker.onConnectivityChanged.listen(_handleConnectivityChange).asFuture<void>();
+    await _connectivityChecker.onConnectivityChanged
+        .listen(_handleConnectivityChange)
+        .asFuture<void>();
 
     // Start periodic internet reachability checks
     _startReachabilityChecks();
@@ -111,7 +117,9 @@ class ConnectivityService {
   }
 
   /// Handle connectivity changes.
-  Future<void> _handleConnectivityChange(List<ConnectivityResult> results) async {
+  Future<void> _handleConnectivityChange(
+    List<ConnectivityResult> results,
+  ) async {
     // Debounce rapid changes
     await Future.delayed(const Duration(milliseconds: 200));
     await _checkConnectivity();
@@ -122,7 +130,8 @@ class ConnectivityService {
     final results = await _connectivityChecker.checkConnectivity();
 
     // Determine local connectivity
-    final hasLocalConnection = results.contains(ConnectivityResult.wifi) ||
+    final hasLocalConnection =
+        results.contains(ConnectivityResult.wifi) ||
         results.contains(ConnectivityResult.mobile) ||
         results.contains(ConnectivityResult.ethernet);
 
@@ -134,7 +143,9 @@ class ConnectivityService {
     // Local connection exists, check internet reachability
     final hasInternet = await _internetChecker.checkInternetReachability();
 
-    _updateStatus(hasInternet ? ConnectivityStatus.internet : ConnectivityStatus.local);
+    _updateStatus(
+      hasInternet ? ConnectivityStatus.internet : ConnectivityStatus.local,
+    );
   }
 
   /// Update the current connectivity status and emit to stream.
@@ -154,7 +165,8 @@ class ConnectivityService {
       final hasInternet = await _internetChecker.checkInternetReachability();
       if (_currentStatus == ConnectivityStatus.local && hasInternet) {
         _updateStatus(ConnectivityStatus.internet);
-      } else if (_currentStatus == ConnectivityStatus.internet && !hasInternet) {
+      } else if (_currentStatus == ConnectivityStatus.internet &&
+          !hasInternet) {
         _updateStatus(ConnectivityStatus.local);
       }
     });
