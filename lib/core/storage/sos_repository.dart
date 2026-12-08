@@ -31,34 +31,28 @@ class SosRepository {
     final dbRecord = await _database.getSosById(id);
     if (dbRecord == null) return null;
 
-    return SosMessage.decode(dbRecord['payload'] as String);
+    return _decodeOrQuarantine(dbRecord);
   }
 
   /// Get all SOS messages.
   /// Returns a list of decoded SosMessages ordered by creation time.
   Future<List<SosMessage>> getAllSos() async {
     final dbRecords = await _database.getAllSos();
-    return dbRecords
-        .map((record) => SosMessage.decode(record['payload'] as String))
-        .toList();
+    return _decodeAll(dbRecords);
   }
 
   /// Get SOS messages by status.
   /// Returns a list of decoded SosMessages with the given status.
   Future<List<SosMessage>> getSosByStatus(String status) async {
     final dbRecords = await _database.getSosByStatus(status);
-    return dbRecords
-        .map((record) => SosMessage.decode(record['payload'] as String))
-        .toList();
+    return _decodeAll(dbRecords);
   }
 
   /// Get all pending SOS messages.
   /// Returns a list of decoded SosMessages with 'pending' status.
   Future<List<SosMessage>> getPendingSos() async {
     final dbRecords = await _database.getPendingSos();
-    return dbRecords
-        .map((record) => SosMessage.decode(record['payload'] as String))
-        .toList();
+    return _decodeAll(dbRecords);
   }
 
   /// Update an SOS message's status.
@@ -104,15 +98,14 @@ class SosRepository {
     final dbRecords = await db.rawQuery('''
       SELECT s.* FROM sos s
       LEFT JOIN backend_uploads bu ON s.id = bu.sos_id
-      WHERE bu.id IS NULL 
-         OR bu.status IN ('${BackendUploadStatus.pending}', 
-                         '${BackendUploadStatus.uploading}', 
-                         '${BackendUploadStatus.failed}')
+      WHERE s.status != '${SosStatus.corrupt}'
+        AND (bu.id IS NULL
+         OR bu.status IN ('${BackendUploadStatus.pending}',
+                         '${BackendUploadStatus.uploading}',
+                         '${BackendUploadStatus.failed}'))
       ORDER BY s.created_at ASC
     ''');
-    return dbRecords
-        .map((record) => SosMessage.decode(record['payload'] as String))
-        .toList();
+    return _decodeAll(dbRecords);
   }
 
   /// Get an SOS message by ID with backend upload status.
@@ -131,8 +124,7 @@ class SosRepository {
 
     if (result.isEmpty) return null;
 
-    final payload = SosMessage.decode(result.first['payload'] as String);
-    return payload;
+    return _decodeOrQuarantine(result.first);
   }
 
   /// Create or update a backend upload record.
@@ -165,15 +157,6 @@ class SosRepository {
   /// Get all backend upload records (for debugging).
   Future<List<Map<String, dynamic>>> getAllBackendUploads() async {
     return await _database.getAllBackendUploads();
-  }
-
-  /// Update an SOS message's backend_incident_id.
-  /// Returns the number of records updated.
-  Future<int> updateSosBackendIncidentId(
-    String id,
-    String? backendIncidentId,
-  ) async {
-    return await _database.updateSosBackendIncidentId(id, backendIncidentId);
   }
 
   /// Mark an SOS as uploaded to the backend.
@@ -353,5 +336,26 @@ class SosRepository {
         whereArgs: [sosId],
       );
     }
+  }
+
+  /// Decodes a stored row. A payload that no longer decodes is marked
+  /// [SosStatus.corrupt] (kept, never forwarded) and null is returned, so one
+  /// bad row cannot break every query.
+  Future<SosMessage?> _decodeOrQuarantine(Map<String, dynamic> row) async {
+    try {
+      return SosMessage.decode(row['payload'] as String);
+    } catch (_) {
+      await _database.updateSosStatus(row['id'] as String, SosStatus.corrupt);
+      return null;
+    }
+  }
+
+  Future<List<SosMessage>> _decodeAll(List<Map<String, dynamic>> rows) async {
+    final messages = <SosMessage>[];
+    for (final row in rows) {
+      final sos = await _decodeOrQuarantine(row);
+      if (sos != null) messages.add(sos);
+    }
+    return messages;
   }
 }

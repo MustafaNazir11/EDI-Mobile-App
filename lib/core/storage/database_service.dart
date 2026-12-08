@@ -4,7 +4,7 @@ import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart';
 
 /// Database version for migration tracking.
-const int _databaseVersion = 4;
+const int _databaseVersion = 5;
 
 /// Database name.
 const String _databaseName = 'herp_database.db';
@@ -17,7 +17,17 @@ class SosStatus {
   static const String forwarded = 'forwarded';
   static const String uploaded = 'uploaded';
   static const String expired = 'expired';
+
+  /// The stored payload could not be decoded. Kept for inspection, never
+  /// forwarded or uploaded.
+  static const String corrupt = 'corrupt';
 }
+
+/// One delivery record per (SOS, recipient). Also created by the v5 migration.
+const String _deliveriesUniqueIndex = '''
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_deliveries_sos_recipient
+  ON deliveries(sos_id, recipient_node_id)
+''';
 
 /// Delivery status values.
 class DeliveryStatus {
@@ -132,6 +142,29 @@ class DatabaseService {
         FROM sos
       ''');
     }
+    // Version 5: one delivery record per (SOS, recipient). Duplicates from
+    // older versions are collapsed first, keeping a successful record if any,
+    // otherwise the oldest. Plain SQL only: Android 7 ships SQLite 3.9, which
+    // has no window functions.
+    if (oldVersion < 5) {
+      await db.execute('''
+        DELETE FROM deliveries WHERE EXISTS (
+          SELECT 1 FROM deliveries d2
+          WHERE d2.sos_id = deliveries.sos_id
+            AND d2.recipient_node_id = deliveries.recipient_node_id
+            AND ((d2.status = '${DeliveryStatus.success}') >
+                   (deliveries.status = '${DeliveryStatus.success}')
+                 OR ((d2.status = '${DeliveryStatus.success}') =
+                       (deliveries.status = '${DeliveryStatus.success}')
+                     AND d2.id < deliveries.id))
+        )
+      ''');
+      await db.execute(_deliveriesUniqueIndex);
+    }
+    // The sos.backend_incident_id column added in version 3 is no longer used
+    // (backend_uploads holds the incident ID). It is left in place on upgraded
+    // databases because SQLite before 3.35 cannot drop columns; fresh
+    // databases never create it.
   }
 
   /// Create database tables on first creation.
@@ -194,6 +227,8 @@ class DatabaseService {
     await db.execute('''
       CREATE INDEX idx_deliveries_status ON deliveries(status)
     ''');
+
+    await db.execute(_deliveriesUniqueIndex);
 
     // Backend uploads table
     await db.execute('''
@@ -380,10 +415,11 @@ class DatabaseService {
     final db = await database;
     final now = DateTime.now().toUtc().toIso8601String();
 
+    // Idempotent: marking an already-seen ID keeps the first timestamp.
     return await db.insert('seen_ids', {
       'sos_id': sosId,
       'processed_at': now,
-    }, conflictAlgorithm: ConflictAlgorithm.fail);
+    }, conflictAlgorithm: ConflictAlgorithm.ignore);
   }
 
   /// Remove a processed SOS ID.
@@ -403,19 +439,31 @@ class DatabaseService {
   // ==================== Delivery Tracking ====================
 
   /// Insert a delivery record.
+  ///
+  /// There is one record per (SOS, recipient): if it already exists, its ID is
+  /// returned and the record is left unchanged.
   Future<int> insertDelivery({
     required String sosId,
     required String recipientNodeId,
     required String status,
   }) async {
     final db = await database;
-    return await db.insert('deliveries', {
-      'sos_id': sosId,
-      'recipient_node_id': recipientNodeId,
-      'status': status,
-      'attempts': 0,
-      'last_attempt_at': null,
-      'error': null,
+    return await db.transaction((txn) async {
+      final existing = await txn.query(
+        'deliveries',
+        columns: ['id'],
+        where: 'sos_id = ? AND recipient_node_id = ?',
+        whereArgs: [sosId, recipientNodeId],
+      );
+      if (existing.isNotEmpty) return existing.first['id'] as int;
+      return await txn.insert('deliveries', {
+        'sos_id': sosId,
+        'recipient_node_id': recipientNodeId,
+        'status': status,
+        'attempts': 0,
+        'last_attempt_at': null,
+        'error': null,
+      });
     });
   }
 
@@ -567,7 +615,7 @@ class DatabaseService {
           'last_attempt_at': null,
           'error': null,
           'next_retry_at': null,
-        });
+        }, conflictAlgorithm: ConflictAlgorithm.ignore);
       }
     });
   }
@@ -654,42 +702,68 @@ class DatabaseService {
     return DateTime.parse(result.first['min_time'] as String);
   }
 
-  /// Update the backend_incident_id for an SOS.
+  // ==================== Expiry ====================
+
+  /// Expires and cleans up old SOS records. Ages are measured from when this
+  /// phone first stored the SOS (`sos.created_at`), not from the SOS's own
+  /// `createdAt`, since other phones' clocks cannot be trusted.
   ///
-  /// Stores the backend-generated incident ID for tracking uploaded SOS messages.
-  Future<int> updateSosBackendIncidentId(
-    String sosId,
-    String? backendIncidentId,
-  ) async {
+  /// - Older than [maxAge]: status becomes `expired`, and its pending or failed
+  ///   deliveries become failed with no retry, so it is no longer forwarded.
+  /// - Expired and older than [retention]: deleted (deliveries and backend
+  ///   uploads cascade), and its ID is kept in `seen_ids` so a later copy of the
+  ///   same SOS is still recognised.
+  ///
+  /// Corrupt records are never deleted here.
+  Future<({int expired, int deleted})> expireSos({
+    required Duration maxAge,
+    required Duration retention,
+    DateTime? now,
+  }) async {
+    if (retention < maxAge) {
+      throw ArgumentError('retention must not be shorter than maxAge');
+    }
+    final nowTime = (now ?? DateTime.now()).toUtc();
+    final expireBefore = nowTime.subtract(maxAge).toIso8601String();
+    final deleteBefore = nowTime.subtract(retention).toIso8601String();
+    final nowStr = nowTime.toIso8601String();
     final db = await database;
 
-    final updates = <String, dynamic>{};
-    if (backendIncidentId != null) {
-      updates['backend_incident_id'] = backendIncidentId;
-    } else {
-      updates['backend_incident_id'] = null;
-    }
-
-    return await db.update('sos', updates, where: 'id = ?', whereArgs: [sosId]);
-  }
-
-  /// Get the backend_incident_id for an SOS.
-  ///
-  /// Returns null if the SOS has not been uploaded to the backend.
-  Future<String?> getSosBackendIncidentId(String sosId) async {
-    final db = await database;
-    final result = await db.query(
-      'sos',
-      columns: ['backend_incident_id'],
-      where: 'id = ?',
-      whereArgs: [sosId],
-    );
-
-    if (result.isEmpty) {
-      return null;
-    }
-
-    return result.first['backend_incident_id'] as String?;
+    return await db.transaction((txn) async {
+      final expired = await txn.rawUpdate(
+        'UPDATE sos SET status = ?, updated_at = ? '
+        'WHERE created_at < ? AND status NOT IN (?, ?)',
+        [
+          SosStatus.expired,
+          nowStr,
+          expireBefore,
+          SosStatus.expired,
+          SosStatus.corrupt,
+        ],
+      );
+      await txn.rawUpdate(
+        'UPDATE deliveries SET status = ?, error = ?, next_retry_at = NULL '
+        'WHERE status IN (?, ?) '
+        'AND sos_id IN (SELECT id FROM sos WHERE status = ?)',
+        [
+          DeliveryStatus.failed,
+          'SOS expired',
+          DeliveryStatus.pending,
+          DeliveryStatus.failed,
+          SosStatus.expired,
+        ],
+      );
+      await txn.rawInsert(
+        'INSERT OR IGNORE INTO seen_ids (sos_id, processed_at) '
+        'SELECT id, ? FROM sos WHERE status = ? AND created_at < ?',
+        [nowStr, SosStatus.expired, deleteBefore],
+      );
+      final deleted = await txn.rawDelete(
+        'DELETE FROM sos WHERE status = ? AND created_at < ?',
+        [SosStatus.expired, deleteBefore],
+      );
+      return (expired: expired, deleted: deleted);
+    });
   }
 
   /// Create or update a backend upload record.
