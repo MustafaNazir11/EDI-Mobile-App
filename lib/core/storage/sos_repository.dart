@@ -132,7 +132,6 @@ class SosRepository {
     if (result.isEmpty) return null;
 
     final payload = SosMessage.decode(result.first['payload'] as String);
-    payload.backendIncidentId = result.first['backend_incident_id'] as String?;
     return payload;
   }
 

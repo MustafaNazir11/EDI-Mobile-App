@@ -6,6 +6,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import '../../../core/location/location_service.dart';
 import '../../sos/models/sos_message.dart';
+import '../../sos/services/sos_creation_service.dart';
+import '../../../core/device/device_identity.dart';
 import '../../../core/ble/ble_connection_service.dart';
 import '../../../core/ble/ble_advertise_service.dart';
 import '../../../core/ble/ble_scan_service.dart';
@@ -22,9 +24,13 @@ class _NearbyDevicesScreenState extends State<NearbyDevicesScreen> {
   final BleAdvertiseService _advertiseService = BleAdvertiseService();
   final BleConnectionService _connectionService = BleConnectionService();
   final LocationService _locationService = LocationService();
+  late final SosCreationService _creationService = SosCreationService(
+    locationService: _locationService,
+  );
   final Set<String> _handledSosIds = {};
-  final String _relayDeviceId =
-    'HERP-RELAY-${DateTime.now().microsecondsSinceEpoch}';
+  // Stable per-installation node ID, the same one used as originDeviceId.
+  final DeviceIdentityProvider _nodeIdentity =
+      PersistentDeviceIdentityProvider.shared;
 
 final Set<String> _relayingSosIds = {};
 
@@ -96,6 +102,8 @@ final Set<String> _relayingSosIds = {};
           'SOS received!\n'
           'ID: ${sos.id}\n'
           'Origin: ${sos.originDeviceId}\n'
+          'Category: ${sos.category ?? "Unknown"}\n'
+          'Description: ${sos.description ?? "None"}\n'
           'Hops: ${sos.hopCount}\n'
           'Latitude: ${sos.latitude ?? "Unavailable"}\n'
           'Longitude: ${sos.longitude ?? "Unavailable"}';
@@ -114,15 +122,17 @@ Future<void> _forwardSos(SosMessage sos) async {
   if (!_relayingSosIds.add(sos.id)) return;
 
   try {
-    // Prevent this relay from appearing twice in the route.
-    if (sos.hasVisited(_relayDeviceId)) return;
+    final relayDeviceId = await _nodeIdentity.getDeviceId();
+
+    // Prevent this relay (or the origin) from appearing twice in the route.
+    if (sos.hasVisited(relayDeviceId)) return;
 
     if (!sos.canForward) {
       debugPrint('HERP: maximum SOS hops reached: ${sos.id}');
       return;
     }
 
-    final forwardedSos = sos.forwardedBy(_relayDeviceId);
+    final forwardedSos = sos.forwardedBy(relayDeviceId);
 
     // Copy the list because scan results may change while sending.
     final nearbyDevices = List<ScanResult>.from(_devices.values);
@@ -247,15 +257,12 @@ Future<void> _sendTestMessage(ScanResult result) async {
   });
 
   try {
-    final location = await _locationService.getCurrentLocation();
-
-    final sos = SosMessage(
-      id: '${DateTime.now().millisecondsSinceEpoch}-$deviceId',
-      originDeviceId: 'HERP-$deviceId',
-      createdAt: DateTime.now().toUtc(),
-      latitude: location.latitude,
-      longitude: location.longitude,
+    // Location is optional; the SOS is created even when GPS is unavailable.
+    final created = await _creationService.createSos(
+      category: 'Test',
+      description: 'Test SOS sent from Nearby Devices',
     );
+    final sos = created.sos;
 
     _handledSosIds.add(sos.id);
 
