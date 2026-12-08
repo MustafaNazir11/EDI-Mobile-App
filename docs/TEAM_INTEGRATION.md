@@ -213,6 +213,21 @@ update the dialog in `_submitReport`.
 - To queue unsent SOS messages, wrap or implement `SosSender` (e.g. save first,
   then try BLE / backend) so the form does not need changing.
 
+**After integration (`integration/member-4`):**
+
+- Two interfaces, two jobs. `SosSender` (above) accepts a new SOS from the
+  form. `SosPeerTransport` (`lib/core/transport/sos_peer_transport.dart`)
+  delivers one SOS to one recipient node and is what
+  `SosDeliveryService.attemptDelivery` calls; BLE and the backend implement it.
+- Save with `SosRepository.saveSosIfNotExists` (the primary key makes it the
+  duplicate check). Report an SOS as saved only if
+  `AppStartup.instance.storage.value == StorageState.ready` and the save
+  returned without error.
+- There is one delivery record per (SOS, recipient); queuing the same pair
+  again is a no-op. Corrupt payloads are marked `corrupt` and skipped. SOS
+  older than `AppStartup.sosMaxAge` are marked `expired` at startup and no
+  longer forwarded. Backend upload issues: `docs/BACKEND_SYNC_ISSUES.md`.
+
 ## 5. Testing without hardware
 
 - Fake location: implement `LocationGateway` (`getCurrentLocation`,
