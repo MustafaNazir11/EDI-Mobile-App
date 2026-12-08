@@ -1,43 +1,35 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
-import 'core/storage/database_service.dart';
-import 'core/storage/recovery_service.dart';
-import 'core/sos/sos_upload_service.dart';
-import 'core/network/connectivity_service.dart';
+import 'core/startup/app_startup.dart';
 import 'core/theme/app_theme.dart';
 import 'features/home/screens/home_screen.dart';
 
-void main() async {
-  // Initialize Flutter binding
+void main() {
   WidgetsFlutterBinding.ensureInitialized();
 
-  // Initialize database service
-  final databaseService = DatabaseService.instance;
-  await databaseService.database;
-
-  // Initialize recovery service
-  final recoveryService = RecoveryService.instance;
-  await recoveryService.init();
-
-  // Initialize upload service
-  final uploadService = SosUploadService.instance;
-  await uploadService.init();
-
-  // Start connectivity monitoring
-  final connectivityService = ConnectivityService.instance;
-  await connectivityService.start();
-
+  // The UI must appear immediately, with or without a network; storage and
+  // background services start afterwards (see AppStartup).
   runApp(const MyApp());
+  unawaited(AppStartup.instance.run());
 }
 
 class MyApp extends StatelessWidget {
-  const MyApp({super.key});
+  const MyApp({super.key, this.startup});
+
+  /// Defaults to [AppStartup.instance]; tests pass their own.
+  final AppStartup? startup;
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'HERP',
       theme: AppTheme.lightTheme,
+      builder: (context, child) => StorageStatusBanner(
+        startup: startup ?? AppStartup.instance,
+        child: child!,
+      ),
       home: const HomeScreen(),
     );
   }
