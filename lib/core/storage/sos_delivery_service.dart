@@ -4,14 +4,14 @@ import 'package:sqflite/sqflite.dart';
 
 import 'package:herp_mobile/core/storage/database_service.dart';
 import 'package:herp_mobile/core/storage/sos_repository.dart';
-import 'package:herp_mobile/core/storage/sos_sender.dart';
+import 'package:herp_mobile/core/transport/sos_peer_transport.dart';
 import 'package:herp_mobile/features/sos/models/sos_message.dart';
 
 /// Service for queueing SOS messages for delivery and tracking delivery state.
 ///
 /// This service provides the persistent queue for outgoing SOS messages.
 /// It does not perform actual sending - that responsibility belongs to
-/// implementations of [SosSender].
+/// implementations of [SosPeerTransport].
 class SosDeliveryService {
   SosDeliveryService._privateConstructor();
 
@@ -210,11 +210,11 @@ class SosDeliveryService {
   ///
   /// Parameters:
   /// - deliveryId: The ID of the delivery to attempt.
-  /// - sender: The SosSender implementation to use.
+  /// - sender: The SosPeerTransport implementation to use.
   /// - now: Optional DateTime for testing. Uses current time if not provided.
   Future<void> attemptDelivery(
     int deliveryId,
-    SosSender sender, [
+    SosPeerTransport sender, [
     DateTime? now,
   ]) async {
     // Check if delivery is already being processed (in-memory guard)

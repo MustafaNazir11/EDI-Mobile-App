@@ -22,13 +22,15 @@ class SendResult {
   }
 }
 
-/// Interface for sending SOS messages to recipients.
+/// Delivers one SOS to one recipient node (a BLE peer, or `'backend'`).
 ///
-/// This is a transport-independent contract. Implementations may use BLE,
-/// WiFi, or other communication methods.
+/// Used by `SosDeliveryService.attemptDelivery`, which owns retry and backoff.
+/// Not to be confused with Member 1's form-facing `SosSender`
+/// (`lib/features/sos/services/sos_sender.dart`), which accepts a newly
+/// created SOS for sending without naming a recipient.
 ///
 /// Note: Local sending success does NOT guarantee remote receipt confirmation.
-abstract class SosSender {
+abstract class SosPeerTransport {
   /// Attempt to send an SOS message to a specific recipient.
   ///
   /// Returns a [SendResult] indicating success or failure with optional error.

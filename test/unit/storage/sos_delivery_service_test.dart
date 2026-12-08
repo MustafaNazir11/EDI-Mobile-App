@@ -2,42 +2,42 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:herp_mobile/core/storage/database_service.dart';
 import 'package:herp_mobile/core/storage/sos_delivery_service.dart';
-import 'package:herp_mobile/core/storage/sos_sender.dart';
+import 'package:herp_mobile/core/transport/sos_peer_transport.dart';
 import 'package:herp_mobile/core/storage/sos_repository.dart';
 import 'package:herp_mobile/features/sos/models/sos_message.dart';
 
-// ==================== Fake SosSender Implementations ====================
+// ==================== Fake SosPeerTransport Implementations ====================
 
-/// Fake SosSender that always succeeds.
-class FakeSosSenderSuccess implements SosSender {
+/// Fake SosPeerTransport that always succeeds.
+class FakePeerTransportSuccess implements SosPeerTransport {
   @override
   Future<SendResult> sendSos(SosMessage sos, String recipientNodeId) async {
     return const SendResult(success: true);
   }
 }
 
-/// Fake SosSender that always fails.
-class FakeSosSenderFail implements SosSender {
+/// Fake SosPeerTransport that always fails.
+class FakePeerTransportFail implements SosPeerTransport {
   @override
   Future<SendResult> sendSos(SosMessage sos, String recipientNodeId) async {
     return const SendResult(success: false, error: 'Simulated failure');
   }
 }
 
-/// Fake SosSender that throws exception.
-class FakeSosSenderException implements SosSender {
+/// Fake SosPeerTransport that throws exception.
+class FakePeerTransportException implements SosPeerTransport {
   @override
   Future<SendResult> sendSos(SosMessage sos, String recipientNodeId) async {
     throw Exception('Simulated exception');
   }
 }
 
-/// Fake SosSender with configurable behavior.
-class FakeSosSenderConfigurable implements SosSender {
+/// Fake SosPeerTransport with configurable behavior.
+class FakePeerTransportConfigurable implements SosPeerTransport {
   final bool shouldSucceed;
   final String? errorMessage;
 
-  FakeSosSenderConfigurable({
+  FakePeerTransportConfigurable({
     required this.shouldSucceed,
     this.errorMessage,
   });
@@ -433,7 +433,7 @@ void main() {
 
     await deliveryService.attemptDelivery(
       deliveryId,
-      FakeSosSenderSuccess(),
+      FakePeerTransportSuccess(),
       DateTime.utc(2024, 1, 15, 11, 0, 0),
     );
 
@@ -459,7 +459,7 @@ void main() {
 
     await deliveryService.attemptDelivery(
       deliveryId,
-      FakeSosSenderSuccess(),
+      FakePeerTransportSuccess(),
       DateTime.utc(2024, 1, 15, 11, 0, 0),
     );
 
@@ -485,7 +485,7 @@ void main() {
 
     await deliveryService.attemptDelivery(
       deliveryId,
-      FakeSosSenderFail(),
+      FakePeerTransportFail(),
       DateTime.utc(2024, 1, 15, 11, 0, 0),
     );
 
@@ -512,7 +512,7 @@ void main() {
 
     await deliveryService.attemptDelivery(
       deliveryId,
-      FakeSosSenderFail(),
+      FakePeerTransportFail(),
       DateTime.utc(2024, 1, 15, 11, 0, 0),
     );
 
@@ -538,7 +538,7 @@ void main() {
 
     await deliveryService.attemptDelivery(
       deliveryId,
-      FakeSosSenderException(),
+      FakePeerTransportException(),
       DateTime.utc(2024, 1, 15, 11, 0, 0),
     );
 
@@ -566,7 +566,7 @@ void main() {
     // Call attemptDelivery without providing 'now' parameter
     await deliveryService.attemptDelivery(
       deliveryId,
-      FakeSosSenderFail(),
+      FakePeerTransportFail(),
     );
 
     final db = await databaseService.database;
@@ -620,7 +620,7 @@ void main() {
     // Attempt delivery - should fail gracefully
     await deliveryService.attemptDelivery(
       deliveryId,
-      FakeSosSenderSuccess(),
+      FakePeerTransportSuccess(),
       DateTime.utc(2024, 1, 15, 11, 0, 0),
     );
 

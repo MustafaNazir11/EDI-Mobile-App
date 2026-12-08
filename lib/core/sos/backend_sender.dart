@@ -1,12 +1,12 @@
 import 'package:herp_mobile/core/network/backend_client.dart';
 import 'package:herp_mobile/core/storage/sos_repository.dart';
 import 'package:herp_mobile/features/sos/models/sos_message.dart';
-import 'package:herp_mobile/core/storage/sos_sender.dart';
+import 'package:herp_mobile/core/transport/sos_peer_transport.dart';
 
 /// Backend sender for SOS messages.
 ///
 /// Sends SOS messages to the HERP backend via REST API.
-class BackendSosSender implements SosSender {
+class BackendSosSender implements SosPeerTransport {
   BackendSosSender._privateConstructor();
 
   static final BackendSosSender instance =
