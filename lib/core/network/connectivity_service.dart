@@ -82,10 +82,11 @@ class ConnectivityService {
   final ConnectivityChecker _connectivityChecker;
   final InternetChecker _internetChecker;
 
-  /// Stream of connectivity status changes.
+  /// Stream of connectivity status changes. Delivered synchronously, so the
+  /// initial status reaches listeners before [start] returns.
   Stream<ConnectivityStatus> get status => _statusController.stream;
   final StreamController<ConnectivityStatus> _statusController =
-      StreamController<ConnectivityStatus>.broadcast();
+      StreamController<ConnectivityStatus>.broadcast(sync: true);
 
   /// Current connectivity status.
   ConnectivityStatus _currentStatus = ConnectivityStatus.none;
@@ -96,24 +97,30 @@ class ConnectivityService {
   /// Check interval for internet reachability (30 seconds).
   static const Duration _checkInterval = Duration(seconds: 30);
 
-  /// Initial connectivity check.
+  StreamSubscription<List<ConnectivityResult>>? _changesSubscription;
+
+  /// Subscribes to connectivity changes and completes after the initial check.
+  ///
+  /// Never waits for the platform stream to end (it never does on a device).
+  /// Calling it again while running does nothing, so several services may
+  /// start it.
   Future<void> start() async {
-    // Perform initial connectivity check
-    await _checkConnectivity();
+    if (_changesSubscription != null) return;
 
-    // Listen for connectivity changes
-    await _connectivityChecker.onConnectivityChanged
-        .listen(_handleConnectivityChange)
-        .asFuture<void>();
-
-    // Start periodic internet reachability checks
+    _changesSubscription = _connectivityChecker.onConnectivityChanged.listen(
+      _handleConnectivityChange,
+    );
     _startReachabilityChecks();
+
+    await _checkConnectivity();
   }
 
   /// Stop listening to connectivity changes and cleanup.
   void stop() {
-    _statusController.close();
+    _changesSubscription?.cancel();
+    _changesSubscription = null;
     _reachabilityCheckTimer?.cancel();
+    _statusController.close();
   }
 
   /// Handle connectivity changes.
@@ -150,6 +157,8 @@ class ConnectivityService {
 
   /// Update the current connectivity status and emit to stream.
   void _updateStatus(ConnectivityStatus newStatus) {
+    // A check still in flight when stop() ran must not add to a closed stream.
+    if (_statusController.isClosed) return;
     if (_currentStatus != newStatus) {
       _currentStatus = newStatus;
       _statusController.add(newStatus);

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:herp_mobile/core/network/connectivity_service.dart';
@@ -114,10 +116,11 @@ void main() {
     await connectivityService.start();
     final status = connectivityService.currentStatus;
     expect(
-        status == ConnectivityStatus.none ||
-            status == ConnectivityStatus.local ||
-            status == ConnectivityStatus.internet,
-        isTrue);
+      status == ConnectivityStatus.none ||
+          status == ConnectivityStatus.local ||
+          status == ConnectivityStatus.internet,
+      isTrue,
+    );
   });
 
   test('status enum includes none case', () {
@@ -131,6 +134,68 @@ void main() {
   test('status enum includes internet case', () {
     expect(ConnectivityStatus.values, contains(ConnectivityStatus.internet));
   });
+
+  // ==================== Regression: M4-1 startup hang ====================
+
+  group(
+    'with a connectivity stream that never closes (like a real device)',
+    () {
+      late OpenConnectivityChecker checker;
+      late ConnectivityService service;
+
+      setUp(() {
+        checker = OpenConnectivityChecker();
+        service = ConnectivityService.test(
+          connectivityChecker: checker,
+          internetChecker: MockInternetChecker(),
+        );
+      });
+
+      tearDown(() => service.stop());
+
+      test('start() completes after the initial check', () async {
+        await service.start().timeout(const Duration(seconds: 2));
+        expect(service.currentStatus, ConnectivityStatus.none);
+        expect(checker.controller.hasListener, isTrue);
+      });
+
+      test('changes after start() are still handled', () async {
+        await service.start().timeout(const Duration(seconds: 2));
+        checker.results = [ConnectivityResult.wifi];
+        checker.controller.add(checker.results);
+        await Future<void>.delayed(const Duration(milliseconds: 400));
+        expect(service.currentStatus, ConnectivityStatus.internet);
+      });
+
+      test('start() twice keeps a single subscription', () async {
+        await service.start();
+        await service.start().timeout(const Duration(seconds: 2));
+        expect(checker.listenCount, 1);
+      });
+
+      test('stop() cancels the subscription', () async {
+        await service.start();
+        service.stop();
+        expect(checker.controller.hasListener, isFalse);
+      });
+    },
+  );
+}
+
+/// Connectivity checker whose change stream stays open, as the plugin's does.
+class OpenConnectivityChecker implements ConnectivityChecker {
+  List<ConnectivityResult> results = [ConnectivityResult.none];
+  int listenCount = 0;
+  late final controller = StreamController<List<ConnectivityResult>>(
+    onListen: () => listenCount++,
+  );
+
+  @override
+  Future<List<ConnectivityResult>> checkConnectivity() async => results;
+
+  @override
+  Stream<List<ConnectivityResult>> get onConnectivityChanged =>
+      controller.stream;
 }
 
 /// Mock connectivity checker for testing.
