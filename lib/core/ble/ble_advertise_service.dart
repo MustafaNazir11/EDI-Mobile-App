@@ -179,7 +179,27 @@ class BleAdvertiseService implements GattServerPort {
 
 /// [PeripheralDriver] on flutter_ble_peripheral.
 class FlutterBlePeripheralDriver implements PeripheralDriver {
+  FlutterBlePeripheralDriver({
+    this._platformChannel = const MethodChannel(
+      'com.example.herp_mobile/platform',
+    ),
+  });
+
   final FlutterBlePeripheral _peripheral = FlutterBlePeripheral();
+  final MethodChannel _platformChannel;
+
+  /// flutter_ble_peripheral 3.1.0 caches its BluetoothLeAdvertiser when the
+  /// engine attaches; if Bluetooth was off then, start() and stop() throw a
+  /// NullPointerException even after Bluetooth is on. MainActivity's
+  /// prepareBleAdvertising refreshes that field (Member 2's fix). Best effort.
+  Future<void> _refreshAndroidAdvertiser() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _platformChannel.invokeMethod<String>('prepareBleAdvertising');
+    } on Object catch (error) {
+      log('Advertiser refresh skipped: $error');
+    }
+  }
 
   @override
   Future<bool> get isSupported => _peripheral.isSupported;
@@ -206,35 +226,48 @@ class FlutterBlePeripheralDriver implements PeripheralDriver {
   Stream<GattWrite> get writes => _peripheral.onGattWrite;
 
   @override
-  Future<PeripheralBluetoothState> start(String nodeId) => _peripheral.start(
-    advertiseData: Platform.isAndroid
-        ? const AndroidAdvertiseData(serviceUuid: BleConstants.herpServiceUuid)
-        : const AdvertiseDataCore(
-            serviceUuid: BleConstants.herpServiceUuid,
-            localName: 'HERP',
-          ),
-    androidSettings: Platform.isAndroid
-        ? AndroidAdvertiseSettings(
-            // The plugin's AdvertiseSettings default is not connectable.
-            advertiseSettings: const AdvertiseSettings(connectable: true),
-            // Node ID only (no device name): 2 + 2 + 16 bytes fits the
-            // 31-byte scan response.
-            advertiseResponseData: AndroidAdvertiseData(
-              manufacturerId: BleConstants.nodeIdManufacturerId,
-              manufacturerData: nodeIdToBytes(nodeId),
+  Future<PeripheralBluetoothState> start(String nodeId) async {
+    await _refreshAndroidAdvertiser();
+    return _peripheral.start(
+      advertiseData: Platform.isAndroid
+          ? const AndroidAdvertiseData(
+              serviceUuid: BleConstants.herpServiceUuid,
+            )
+          : const AdvertiseDataCore(
+              serviceUuid: BleConstants.herpServiceUuid,
+              localName: 'HERP',
             ),
-          )
-        : null,
-    gattServer: const GattServerSettings(
-      serviceUuid: BleConstants.herpServiceUuid,
-      rxCharacteristicUuid: BleConstants.rxCharacteristicUuid,
-      txCharacteristicUuid: BleConstants.txCharacteristicUuid,
-    ),
+      androidSettings: Platform.isAndroid
+          ? AndroidAdvertiseSettings(
+              // The plugin's AdvertiseSettings default is not connectable.
+              advertiseSettings: const AdvertiseSettings(connectable: true),
+              // Node ID only (no device name): 2 + 2 + 16 bytes fits the
+              // 31-byte scan response.
+              advertiseResponseData: AndroidAdvertiseData(
+                manufacturerId: BleConstants.nodeIdManufacturerId,
+                manufacturerData: nodeIdToBytes(nodeId),
+              ),
+            )
+          : null,
+      gattServer: const GattServerSettings(
+        serviceUuid: BleConstants.herpServiceUuid,
+        rxCharacteristicUuid: BleConstants.rxCharacteristicUuid,
+        txCharacteristicUuid: BleConstants.txCharacteristicUuid,
+      ),
+    );
+  }
+
+  @override
+  Future<void> stop() async {
+    await _refreshAndroidAdvertiser();
+    await _peripheral.stop();
+  }
+
+  // Named explicitly: the plugin refuses an unnamed send as soon as the
+  // service serves more than one notifying characteristic.
+  @override
+  Future<void> sendData(Uint8List data) => _peripheral.sendData(
+    data,
+    characteristicUuid: BleConstants.txCharacteristicUuid,
   );
-
-  @override
-  Future<void> stop() => _peripheral.stop();
-
-  @override
-  Future<void> sendData(Uint8List data) => _peripheral.sendData(data);
 }
