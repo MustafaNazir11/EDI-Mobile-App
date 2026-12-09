@@ -8,8 +8,8 @@
 
 - **Package name:** `herp_mobile` (`applicationId` / Android namespace: `com.example.herp_mobile`)
 - **Offline-first SOS creation:** Citizen users can report `Medical`, `Fire`, `Accident`, or `Safety` emergencies even without GPS or internet.
-- **BLE peer discovery & advertising (Member 2):** Continuous BLE scanning, connectable HERP peripheral advertising, compact scan-response discovery tokens, full persistent UUID v4 node verification over GATT, rotating MAC deduplication, stale-peer pruning, and Bluetooth OFF/ON recovery.
-- **BLE SOS relay (Member 3):** Connects to verified nearby HERP peers to send and forward `SosMessage` payloads while tracking `route` and `hopCount`.
+- **BLE permissions & nearby devices UI (Member 2):** Android 11 / 12+ runtime permission handling, the Android advertiser refresh in `MainActivity`, and the Nearby HERP Devices screen.
+- **BLE transport (Member 3):** One app-wide `BleTransportService`, started at app launch, owns advertising, scanning, the GATT server and the framed SOS transfer protocol. Each phone advertises its full 16-byte node ID in the scan response; peers are keyed by node ID, follow address rotation, and go stale 30 s after their last advertisement.
 - **Offline storage & sync (Member 4):** SQLite persistence (`sos`, `seen_ids`, `deliveries`), exponential-backoff retry queue, and optional backend upload when online.
 
 ---
@@ -22,12 +22,15 @@ lib/
 ├── core/
 │   ├── auth/auth_service.dart                 # Member 4: Backend auth
 │   ├── ble/
-│   │   ├── ble_constants.dart                 # Member 2: Shared UUIDs, timeouts, discovery constants
-│   │   ├── discovered_herp_device.dart        # Member 2: Verified peer model & token codec
+│   │   ├── ble_constants.dart                 # Shared UUIDs, node-ID manufacturer ID, BleErrorFormatter (M2)
 │   │   ├── ble_permissions.dart               # Member 2: Android 11 / 12+ runtime permission manager
-│   │   ├── ble_advertise_service.dart         # Member 2: Connectable advertising + GATT server
-│   │   ├── ble_scan_service.dart              # Member 2: Continuous scanning, verification, deduplication
-│   │   └── ble_connection_service.dart        # Member 3: GATT SOS transmission
+│   │   ├── ble_transport_service.dart         # Member 3: App-wide owner of the BLE lifecycle
+│   │   ├── ble_advertise_service.dart         # Member 3: The one advertisement + GATT server
+│   │   ├── ble_discovery_service.dart         # Member 3: FbpBleScanner + scan watchdog
+│   │   ├── ble_peer_directory.dart            # Member 3: Nearby peers by node ID, freshness
+│   │   ├── ble_peer_connector.dart            # Member 3: Send to a peer by node ID
+│   │   ├── ble_gatt_link.dart, ble_frame*.dart, ble_transfer*.dart # Member 3: Framed transfer protocol
+│   │   └── ble_connection_service.dart        # Legacy JSON SOS write (test send / relay on the screen)
 │   ├── device/device_identity.dart            # Member 1: Persistent UUID v4 node ID (`herp.node_id`)
 │   ├── location/location_service.dart         # Member 1: GPS location & fallback
 │   ├── network/                               # Member 4: Connectivity & backend HTTP client
@@ -37,7 +40,7 @@ lib/
 │   ├── theme/                                 # Member 1: Material theme & colors
 │   └── transport/sos_peer_transport.dart        # Member 4: Peer delivery interface
 └── features/
-    ├── ble/screens/nearby_devices_screen.dart # Shared (M2/M3/M1): BLE discovery, relay & GPS test UI
+    ├── ble/screens/nearby_devices_screen.dart # Shared (M2/M3/M1): read-only view of the transport, relay & GPS test UI
     ├── home/screens/home_screen.dart          # Member 1: Citizen home dashboard
     ├── incidents/screens/report_incident_screen.dart # Member 1: Emergency SOS form
     └── sos/
@@ -187,7 +190,7 @@ Recommended VS Code extensions:
 flutter analyze
 ```
 
-Verify there are **0 errors** and **0 warnings** (note: Flutter `3.50.2` reports pre-existing `info` hints such as `deprecated_member_use` on `package:flutter/material.dart` and `use_null_aware_elements` in `backend_client.dart`).
+Verify that it reports **No issues found** on the agreed Flutter `3.47.7`.
 
 ---
 
@@ -199,10 +202,10 @@ Run the full test suite:
 flutter test
 ```
 
-Run only Member 2's BLE discovery unit & widget tests:
+Run only the BLE unit & widget tests:
 
 ```powershell
-flutter test test/core/ble/ble_discovery_test.dart test/features/ble/nearby_devices_screen_test.dart
+flutter test test/core/ble test/features/ble
 ```
 
 ---
@@ -287,12 +290,9 @@ Or without ADB:
 
 1. Open the app on **two or more** physical Android phones.
 2. On the Home screen, tap **Nearby HERP Devices**.
-3. Grant the requested runtime permissions when prompted.
-4. Confirm on each phone:
-   - **Bluetooth is enabled** card shows `This node: HERP-XXXXXXXX`.
-   - **Discovery:** shows `Scanning continuously`.
-   - **Advertising:** shows `Advertising active as HERP-XXXXXXXX`.
-5. Wait a few seconds for peers to verify each other's persistent node ID over GATT.
+3. Grant the runtime permissions when prompted (the app asks once at launch; the screen's **Grant Permissions** button asks again).
+4. Confirm on each phone that the top card shows `BLE relay: Running` and `This node: HERP-XXXXXXXX`, with no red problem lines.
+5. Wait a few seconds for each phone to receive the other's advertisement.
 6. Confirm each peer appears **once** under `Discovered HERP peers (N)` with its `HERP-XXXXXXXX` label, full UUID v4 node ID, RSSI, and `Seen ... ago`.
 7. Tap the **Send** icon on a peer card to send a `'Test'` SOS and verify the receiving phone displays the SOS payload and forwards it only to unvisited peers.
 
@@ -334,9 +334,9 @@ Prepare **3 physical Android phones** (e.g., **Phone A** [Android 12+], **Phone 
 2. **Verify unique persistent IDs:** Open **Nearby HERP Devices** on A, B, and C. Grant permissions on each (on Phone C / Android 11, also ensure Location Services are ON). Record each phone's `This node: HERP-XXXXXXXX`. Verify all three are distinct and remain identical after force-closing and reopening the app.
 3. **Verify cross-discovery & self-exclusion:** Confirm each phone discovers the other **2** peers (`Discovered HERP peers (2)`) and never lists itself. Confirm unrelated nearby Bluetooth devices (headphones, watches, TVs) do **not** appear.
 4. **Verify live timestamp updates:** Watch `Seen ... ago` refresh while all 3 phones stay in range, without creating duplicate cards.
-5. **Verify advertising restart & MAC rotation deduplication:** On Phone B, tap **Stop Advertising**, wait 2 seconds, then tap **Start Advertising** (repeat 2–3 times). On Phones A and C, confirm Phone B's peer count stays `2` with the exact same `nodeId` (even if Android rotated Phone B's private BLE MAC address).
-6. **Verify stale peer removal:** Turn off Bluetooth (or close the app) on Phone C. Wait ~35 seconds (default stale timeout is `30s`, cleanup runs every `5s`). Confirm Phone C disappears from Phones A and B.
-7. **Verify Bluetooth OFF/ON recovery:** On Phone A, toggle Bluetooth **OFF** for 5 seconds, then **ON**. Confirm discovery pauses cleanly (`Paused (Bluetooth off)`), advertising pauses, and both automatically recover (`Scanning continuously` and `Advertising active`) without restarting the app, rediscovering Phones B and C.
+5. **Verify the screen does not own BLE:** On Phone B, leave the Nearby HERP Devices screen and return 2–3 times. On Phones A and C, confirm Phone B never disappears and keeps the same `nodeId`.
+6. **Verify stale peer removal:** Turn off Bluetooth (or close the app) on Phone C. Wait ~45 seconds (stale after `30s`; pruned by the 15 s discovery watchdog). Confirm Phone C disappears from Phones A and B.
+7. **Verify Bluetooth OFF/ON recovery:** On Phone A, toggle Bluetooth **OFF** for 5 seconds, then **ON**. Confirm the card shows a Bluetooth-off problem, then returns to `BLE relay: Running` within ~15 seconds without restarting the app, rediscovering Phones B and C.
 8. **Verify SOS relay loop prevention (Member 3 integration):** Tap **Send** on Phone A toward Phone B while Phone C is nearby, and verify SOS forwarding uses verified `nodeId`s in `SosMessage.route`.
 
 ---
@@ -357,33 +357,28 @@ Prepare **3 physical Android phones** (e.g., **Phone A** [Android 12+], **Phone 
 
 - **Android 11 discovers 0 devices:** Ensure both **Location permission** is granted AND **Location Services** are enabled in phone Quick Settings.
 - **Permission permanently denied:** Tap **Open App Settings** in the on-screen warning card and enable **Nearby devices** (Android 12+) or **Location** (Android 11).
-- **`ADVERTISE_FAILED_DATA_TOO_LARGE` on legacy BLE:** Avoided in Member 2 by omitting the phone's Bluetooth adapter name (`includeDeviceName: false`) and sending a fixed 11-byte service-data payload (`29` bytes total with 128-bit UUID header, fitting Android's 31-byte legacy scan-response limit).
-- **Peer temporarily disappears when Bluetooth toggles or advertising restarts:** Wait ~2–5 seconds for automatic Bluetooth recovery and GATT node verification; stale entries expire after `30s` (`BleConstants.defaultStaleDeviceTimeout`).
+- **`ADVERTISE_FAILED_DATA_TOO_LARGE` on legacy BLE:** Avoided by leaving the device name out: the scan response holds only the node ID as manufacturer data (2 + 2 + 16 = 20 bytes, within Android's 31-byte legacy limit).
+- **Peer temporarily disappears when Bluetooth toggles:** The transport rebuilds the GATT server when Bluetooth returns and its watchdog retries every 15 s; peers go stale 30 s after their last advertisement (`BlePeerDirectory.staleAfter`).
 - **OEM battery optimization (Xiaomi / Realme / Samsung):** Keep the screen awake or disable aggressive battery optimization during multi-phone field tests, as Android throttles background BLE scans when the screen turns off.
 
 ---
 
-## 25. Member 2 Implementation Details
+## 25. BLE Discovery Details (integrated)
 
 - **HERP Service UUID:** `7d2f3a10-6b84-4c91-a2e7-5f0d8b3c1001` (`BleConstants.herpServiceUuid`)
-- **Node Identity GATT Characteristic UUID:** `7d2f3a10-6b84-4c91-a2e7-5f0d8b3c1002` (`BleConstants.nodeIdentityCharacteristicUuid`)
-- **Member 3 SOS RX Characteristic UUID (preserved):** `6e400002-b5a3-f393-e0a9-e50e24dcca9e` (`BleConstants.sosRxCharacteristicUuid` / `defaultRxCharacteristicUuid`)
-- **Advertising packet strategy:**
-  - Primary packet: `herpServiceUuid`, `connectable: true`, `timeout: 0`, `includeDeviceName: false`
-  - Scan response: `serviceDataUuid: herpServiceUuid` carrying 11 bytes (`[0x48, 0x50, 0x01]` `'HP' v1` + first 8 bytes of the persistent UUID v4 from `PersistentDeviceIdentityProvider.shared.getDeviceId()`).
-- **Two-stage verification & deduplication:**
-  - Candidate scan results must match `herpServiceUuid` or a valid HERP `serviceData` token (arbitrary or name-only `"HERP"` devices are rejected).
-  - Each newly seen `remoteId` is verified once by connecting and subscribing/reading the full 36-char UUID v4 from `nodeIdentityCharacteristicUuid`.
-  - Confirmed peers are stored in a map keyed by persistent `nodeId` (with `remoteId -> nodeId` cache), so rotating MAC addresses update the existing peer record instead of creating duplicates.
-  - Local `nodeId` is excluded from the peers list.
-  - Configurable stale timeout: `BleConstants.defaultStaleDeviceTimeout` (`Duration(seconds: 30)`), pruned every `5s` (`BleConstants.staleCleanupInterval`).
+- **RX (write) characteristic:** `6e400002-b5a3-f393-e0a9-e50e24dcca9e` (`BleConstants.rxCharacteristicUuid`)
+- **TX (notify) characteristic:** `6e400003-b5a3-f393-e0a9-e50e24dcca9e` (`BleConstants.txCharacteristicUuid`); every notification names it explicitly.
+- **Advertising packet:** primary packet carries `herpServiceUuid`, connectable; the scan response carries the full 16-byte node ID as manufacturer data under `BleConstants.nodeIdManufacturerId` (`0xFFFF`, the Bluetooth SIG test ID: **test only, must be replaced before release**).
+- **Discovery:** `FbpBleScanner` filters by `herpServiceUuid`; `BlePeerDirectory` keys peers by node ID, uses each scan result's own timestamp for freshness (an accumulated scan list cannot keep a departed peer alive), follows the newest address on rotation, and excludes this phone. No GATT connection is needed to identify a peer.
+- **Ownership:** `BleTransportService.instance` (started by `AppStartup`) owns advertising, scanning and the GATT server. The Nearby HERP Devices screen only reads `status` and `nearbyPeers`; leaving it stops nothing.
 
 ---
 
 ## 26. Known Limitations
 
-- **Simulated vs. physical BLE verification:** Automated tests (`test/core/ble/ble_discovery_test.dart` and `test/features/ble/nearby_devices_screen_test.dart`) use mocked/fake BLE gateways. Multi-phone RF behavior, Android 11 vs. Android 12+ permission dialogs, and real Bluetooth toggling require physical Android device testing.
-- **Initial GATT verification connection:** Because a full 16-byte UUID v4 plus a 128-bit service-data UUID exceeds a legacy 31-byte scan response (`34 > 31` bytes), each newly observed `remoteId` performs one brief GATT connection to read and verify the peer's full persistent `nodeId`.
+- **Simulated vs. physical BLE verification:** Automated tests under `test/core/ble` and `test/features/ble` use fakes and mocked platform channels. Multi-phone RF behavior, Android 11 vs. Android 12+ permission dialogs, and real Bluetooth toggling require physical Android device testing.
+- **Test-only company ID:** the node ID is advertised under `0xFFFF`, which must not ship.
+- **Two SOS paths share the RX characteristic:** the screen's test send / relay still writes legacy JSON, while the transport speaks the framed protocol; each ignores the other's bytes. Moving the screen to `BlePeerConnector` is later work.
 - **Background scanning limits:** Android OS restricts continuous BLE scanning when the app is backgrounded or the screen is off for extended periods.
 - **Pre-existing backend sync items:** Cloud upload issues documented in [BACKEND_SYNC_ISSUES.md](docs/BACKEND_SYNC_ISSUES.md) are outside Member 2's scope and remain for the backend sync owner.
 
@@ -405,16 +400,14 @@ git add `
   android/app/src/main/AndroidManifest.xml `
   android/app/src/main/kotlin/com/example/herp_mobile/MainActivity.kt `
   android/gradle.properties `
-  lib/core/ble/ble_constants.dart `
-  lib/core/ble/discovered_herp_device.dart `
   lib/core/ble/ble_permissions.dart `
-  lib/core/ble/ble_advertise_service.dart `
-  lib/core/ble/ble_scan_service.dart `
   lib/features/ble/screens/nearby_devices_screen.dart `
-  test/core/ble/ble_discovery_test.dart `
+  test/core/ble/ble_permissions_test.dart `
   test/features/ble/nearby_devices_screen_test.dart `
   README.md
 
 git status
-git commit -m "feat(ble): complete Member 2 BLE scanning, advertising, and device discovery"
+git commit -m "<describe the Member 2 change>"
 ```
+
+Since the BLE integration, scanning, advertising and the GATT server live in Member 3's files (`ble_transport_service.dart`, `ble_advertise_service.dart`, `ble_discovery_service.dart`, `ble_peer_directory.dart`); coordinate changes there with Member 3.
