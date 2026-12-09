@@ -12,6 +12,7 @@ import 'package:herp_mobile/core/ble/ble_transfer_receiver.dart';
 import 'package:herp_mobile/core/device/device_identity.dart';
 import 'package:herp_mobile/core/storage/partial_transfer_store.dart';
 import 'package:herp_mobile/core/storage/sqlite_partial_transfer_store.dart';
+import 'package:herp_mobile/core/transport/sos_relay_service.dart';
 import 'package:herp_mobile/features/sos/models/sos_message.dart';
 
 enum BleTransportState { stopped, starting, running, failed }
@@ -69,6 +70,7 @@ class BleTransportService {
               state == BluetoothAdapterState.off,
         )
         .map((state) => state == BluetoothAdapterState.on),
+    onSosStored: (sos) => SosRelayService.instance.onSosStored(sos),
   );
 
   final GattServerPort server;
@@ -89,7 +91,8 @@ class BleTransportService {
   /// bounded.
   final int maxPendingWrites;
 
-  /// Called once for each SOS newly stored from a peer (Phase 2e relays it).
+  /// Called once for each SOS newly stored from a peer, after it is stored
+  /// and MESSAGE_ACK was sent; the app instance relays it.
   final void Function(SosMessage sos)? onSosStored;
 
   final ValueNotifier<BleTransportStatus> status = ValueNotifier(

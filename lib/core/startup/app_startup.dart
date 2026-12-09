@@ -7,6 +7,7 @@ import '../network/connectivity_service.dart';
 import '../sos/sos_upload_service.dart';
 import '../storage/database_service.dart';
 import '../storage/recovery_service.dart';
+import '../transport/sos_relay_service.dart';
 
 enum StorageState { starting, ready, failed }
 
@@ -42,7 +43,10 @@ class AppStartup {
     ),
     startRecovery: RecoveryService.instance.init,
     startUploads: SosUploadService.instance.init,
-    startBleTransport: BleTransportService.instance.start,
+    startBleTransport: () async {
+      await BleTransportService.instance.start();
+      SosRelayService.instance.start();
+    },
   );
 
   final Future<void> Function() openDatabase;

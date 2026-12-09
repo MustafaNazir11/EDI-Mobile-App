@@ -33,12 +33,17 @@ BleAdvertisement herpAd(
 /// A remote HERP phone acting as GATT server: a real Phase 2a receiver whose
 /// replies go to every connection, as flutter_ble_peripheral does.
 class FakePeripheral {
-  FakePeripheral({PartialTransferStore? store})
-    : store = store ?? InMemoryPartialTransferStore() {
+  FakePeripheral({
+    PartialTransferStore? store,
+    void Function(SosMessage sos)? onSosStored,
+  }) : store = store ?? InMemoryPartialTransferStore() {
     receiver = TransferReceiver(
       store: this.store,
       notify: _notifyAll,
-      onSosStored: stored.add,
+      onSosStored: (sos) {
+        stored.add(sos);
+        onSosStored?.call(sos);
+      },
     );
   }
 
