@@ -122,9 +122,9 @@ void main() {
   });
 
   group('schema (M4-3)', () {
-    test('fresh install is version 5 with the expected tables', () async {
+    test('fresh install is version 6 with the expected tables', () async {
       final db = await databaseService.database;
-      expect(await db.getVersion(), 5);
+      expect(await db.getVersion(), 6);
       expect(await columns(db, 'sos'), {
         'id',
         'payload',
@@ -154,7 +154,7 @@ void main() {
 
         final upgraded = DatabaseService.withPath(path);
         final db = await upgraded.database;
-        expect(await db.getVersion(), 5);
+        expect(await db.getVersion(), 6);
 
         final fresh = await databaseService.database;
         for (final table in [
@@ -162,6 +162,8 @@ void main() {
           'seen_ids',
           'deliveries',
           'backend_uploads',
+          'partial_transfers',
+          'partial_frames',
         ]) {
           expect(
             await columns(db, table),

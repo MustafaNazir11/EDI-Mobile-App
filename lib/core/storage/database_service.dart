@@ -4,7 +4,7 @@ import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart';
 
 /// Database version for migration tracking.
-const int _databaseVersion = 5;
+const int _databaseVersion = 6;
 
 /// Database name.
 const String _databaseName = 'herp_database.db';
@@ -28,6 +28,44 @@ const String _deliveriesUniqueIndex = '''
   CREATE UNIQUE INDEX IF NOT EXISTS idx_deliveries_sos_recipient
   ON deliveries(sos_id, recipient_node_id)
 ''';
+
+/// Incomplete incoming BLE transfers (schema v6), used by
+/// SqlitePartialTransferStore. Created by onCreate and by the v6 upgrade.
+/// IF NOT EXISTS: when an older build opens a v6 database, sqflite silently
+/// sets the version back to 5 and keeps these tables, so a later v6 build runs
+/// this upgrade again.
+Future<void> _createPartialTransferTables(DatabaseExecutor db) async {
+  await db.execute('''
+    CREATE TABLE IF NOT EXISTS partial_transfers(
+      transfer_id INTEGER PRIMARY KEY,
+      sos_id TEXT NOT NULL,
+      total_length INTEGER NOT NULL,
+      frame_count INTEGER NOT NULL,
+      frame_payload_size INTEGER NOT NULL,
+      message_crc INTEGER NOT NULL,
+      received_count INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )
+  ''');
+  await db.execute('''
+    CREATE INDEX IF NOT EXISTS idx_partial_transfers_updated
+    ON partial_transfers(updated_at)
+  ''');
+  await db.execute('''
+    CREATE INDEX IF NOT EXISTS idx_partial_transfers_sos
+    ON partial_transfers(sos_id)
+  ''');
+  await db.execute('''
+    CREATE TABLE IF NOT EXISTS partial_frames(
+      transfer_id INTEGER NOT NULL
+        REFERENCES partial_transfers(transfer_id) ON DELETE CASCADE,
+      frame_index INTEGER NOT NULL,
+      payload BLOB NOT NULL,
+      PRIMARY KEY(transfer_id, frame_index)
+    )
+  ''');
+}
 
 /// Delivery status values.
 class DeliveryStatus {
@@ -161,6 +199,10 @@ class DatabaseService {
       ''');
       await db.execute(_deliveriesUniqueIndex);
     }
+    // Version 6: partial BLE transfers. New tables only; no data changes.
+    if (oldVersion < 6) {
+      await _createPartialTransferTables(db);
+    }
     // The sos.backend_incident_id column added in version 3 is no longer used
     // (backend_uploads holds the incident ID). It is left in place on upgraded
     // databases because SQLite before 3.35 cannot drop columns; fresh
@@ -254,6 +296,8 @@ class DatabaseService {
     await db.execute('''
       CREATE INDEX idx_backend_uploads_next_retry_at ON backend_uploads(next_retry_at)
     ''');
+
+    await _createPartialTransferTables(db);
   }
 
   /// Reset the database (for testing).
@@ -314,8 +358,14 @@ class DatabaseService {
   /// Insert an SOS only if it doesn't already exist.
   /// Returns true if inserted, false if duplicate.
   /// Never modifies existing SOS records.
-  Future<bool> insertSosIfNotExists(String id, String payload) async {
-    final db = await database;
+  ///
+  /// Pass [executor] to run inside a caller's transaction (its `txn`).
+  Future<bool> insertSosIfNotExists(
+    String id,
+    String payload, {
+    DatabaseExecutor? executor,
+  }) async {
+    final db = executor ?? await database;
     final now = DateTime.now().toUtc().toIso8601String();
 
     try {
