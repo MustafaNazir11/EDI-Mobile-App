@@ -1,8 +1,7 @@
-import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_ble_peripheral/flutter_ble_peripheral.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -10,12 +9,14 @@ import 'package:herp_mobile/core/ble/ble_advertise_service.dart';
 import 'package:herp_mobile/core/ble/ble_connection_service.dart';
 import 'package:herp_mobile/core/ble/ble_constants.dart';
 import 'package:herp_mobile/core/ble/ble_permissions.dart';
-import 'package:herp_mobile/core/ble/ble_scan_service.dart';
-import 'package:herp_mobile/core/ble/discovered_herp_device.dart';
+import 'package:herp_mobile/core/ble/ble_transport_service.dart';
 import 'package:herp_mobile/core/device/device_identity.dart';
+import 'package:herp_mobile/core/storage/partial_transfer_store.dart';
 import 'package:herp_mobile/features/ble/screens/nearby_devices_screen.dart';
 import 'package:herp_mobile/features/sos/models/sos_message.dart';
 import 'package:permission_handler/permission_handler.dart';
+
+import '../../core/ble/fake_gatt.dart';
 
 class _TestPermissionGateway implements BlePermissionGateway {
   _TestPermissionGateway({this.granted = true, this.permanentlyDenied = false});
@@ -53,105 +54,6 @@ class _TestPermissionGateway implements BlePermissionGateway {
   Future<bool> openAppSettingsPage() async => true;
 }
 
-class _TestScannerGateway implements BleScannerGateway {
-  final resultsController =
-      StreamController<List<BleScanObservation>>.broadcast();
-  final scanningController = StreamController<bool>.broadcast();
-  final adapterController = StreamController<BluetoothAdapterState>.broadcast();
-
-  final Map<String, String?> verifiedIds = {};
-
-  @override
-  Stream<List<BleScanObservation>> get scanResults => resultsController.stream;
-
-  @override
-  Stream<bool> get isScanning => scanningController.stream;
-
-  @override
-  Stream<BluetoothAdapterState> get adapterState => adapterController.stream;
-
-  @override
-  Future<void> startScan({required bool androidCheckLocationServices}) async {
-    scanningController.add(true);
-  }
-
-  @override
-  Future<void> stopScan() async {
-    scanningController.add(false);
-  }
-
-  @override
-  Future<String?> verifyNodeId(BleScanObservation observation) async =>
-      verifiedIds[observation.remoteId];
-
-  Future<void> close() async {
-    await resultsController.close();
-    await scanningController.close();
-    await adapterController.close();
-  }
-}
-
-class _TestAdvertiserGateway implements BleAdvertiserGateway {
-  final stateController = StreamController<PeripheralState>.broadcast();
-  final dataController = StreamController<Uint8List>.broadcast();
-  final subController = StreamController<GattSubscription>.broadcast();
-  bool active = false;
-  Object? startError;
-
-  @override
-  bool get isAndroid => true;
-
-  @override
-  Future<bool> get isSupported async => true;
-
-  @override
-  Future<bool> get isAdvertising async => active;
-
-  @override
-  Future<bool> get isBluetoothOn async => true;
-
-  @override
-  Stream<PeripheralState>? get onPeripheralStateChanged =>
-      stateController.stream;
-
-  @override
-  Stream<Uint8List> get onDataReceived => dataController.stream;
-
-  @override
-  Stream<GattSubscription> get onCharacteristicSubscriptionChanged =>
-      subController.stream;
-
-  @override
-  Future<PeripheralBluetoothState> start({
-    required AdvertiseDataCore advertiseData,
-    GattServerSettings? gattServer,
-    AndroidAdvertiseSettings? androidSettings,
-  }) async {
-    if (startError != null) {
-      throw startError!;
-    }
-    active = true;
-    stateController.add(PeripheralState.advertising);
-    return PeripheralBluetoothState.ready;
-  }
-
-  @override
-  Future<PeripheralBluetoothState> stop() async {
-    active = false;
-    stateController.add(PeripheralState.idle);
-    return PeripheralBluetoothState.ready;
-  }
-
-  @override
-  Future<void> sendData(Uint8List data, {String? characteristicUuid}) async {}
-
-  Future<void> close() async {
-    await stateController.close();
-    await dataController.close();
-    await subController.close();
-  }
-}
-
 class _FixedIdentity implements DeviceIdentityProvider {
   _FixedIdentity(this.id);
   final String id;
@@ -171,338 +73,181 @@ class _RecordingConnectionService extends BleConnectionService {
 }
 
 void main() {
-  const localId = '11111111-1111-4111-8111-111111111111';
+  const localId = nodeA;
   const peerId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
   const peerBId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 
-  testWidgets(
-    'displays verified HERP peers, live scan/advertise status, and handles BT off',
-    (tester) async {
-      final scannerGateway = _TestScannerGateway();
-      final advertiserGateway = _TestAdvertiserGateway();
-      final permissions = BlePermissions(gateway: _TestPermissionGateway());
-      final identity = _FixedIdentity(localId);
+  late FakeServerPort server;
+  late FakeScanner scanner;
+  late BleTransportService transport;
+  late FakePeripheralDriver driver;
+  late _RecordingConnectionService connection;
 
-      final scanService = BleScanService(
-        gateway: scannerGateway,
-        permissions: permissions,
-        deviceIdentity: identity,
-        staleCleanupInterval: const Duration(minutes: 5),
-      );
-      final advertiseService = BleAdvertiseService(
-        gateway: advertiserGateway,
-        permissions: permissions,
-        deviceIdentity: identity,
-      );
+  // Built inside each test body: futures created in setUp belong to the real
+  // zone, and the widget tester's fake time would never run them.
+  void init() {
+    server = FakeServerPort();
+    scanner = FakeScanner();
+    transport = BleTransportService(
+      server: server,
+      scanner: scanner,
+      connector: FakeGattConnector((_, _) => throw StateError('unused')),
+      store: InMemoryPartialTransferStore(),
+      nodeId: () async => localId,
+    );
+    driver = FakePeripheralDriver();
+    connection = _RecordingConnectionService();
+  }
 
-      scannerGateway.adapterController.add(BluetoothAdapterState.on);
-      scannerGateway.verifiedIds['AA:BB:CC:DD:EE:01'] = peerId;
+  Widget screen({_TestPermissionGateway? permissions}) => NearbyDevicesScreen(
+    transport: transport,
+    advertiseService: BleAdvertiseService(driver),
+    connectionService: connection,
+    permissions: BlePermissions(
+      gateway: permissions ?? _TestPermissionGateway(),
+    ),
+    deviceIdentity: _FixedIdentity(localId),
+  );
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: NearbyDevicesScreen(
-            scanService: scanService,
-            advertiseService: advertiseService,
-            permissions: permissions,
-            deviceIdentity: identity,
-          ),
-        ),
-      );
-      // Let async init + streams settle without blocking on LinearProgressIndicator.
+  Future<void> startTransport(WidgetTester tester) async {
+    transport.start();
+    await tester.pump();
+    expect(transport.status.value.state, BleTransportState.running);
+  }
+
+  Future<void> stopTransport(WidgetTester tester) async {
+    transport.stop(); // cancels the watchdog timer before the test ends
+    await tester.pump();
+  }
+
+  testWidgets('opening and closing the screen leaves the transport running', (
+    tester,
+  ) async {
+    init();
+    await startTransport(tester);
+
+    for (var visit = 0; visit < 3; visit++) {
+      await tester.pumpWidget(MaterialApp(home: screen()));
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
-
-      expect(find.text('Bluetooth is enabled'), findsOneWidget);
-      expect(find.text('This node: HERP-11111111'), findsOneWidget);
-      expect(find.text('Discovery: Scanning continuously'), findsOneWidget);
-      expect(
-        find.textContaining('Advertising active as HERP-11111111'),
-        findsOneWidget,
-      );
-
-      scannerGateway.resultsController.add([
-        BleScanObservation(
-          remoteId: 'AA:BB:CC:DD:EE:01',
-          rssi: -52,
-          serviceUuids: const [BleConstants.herpServiceUuid],
-          serviceData: {
-            BleConstants.herpServiceUuid:
-                HerpDiscoveryCodec.encodeDiscoveryPayload(peerId),
-          },
-        ),
-      ]);
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
-
-      expect(find.text('Discovered HERP peers (1)'), findsOneWidget);
-      expect(find.text('HERP-AAAAAAAA'), findsOneWidget);
-      expect(find.textContaining(peerId), findsOneWidget);
-
-      // Bluetooth turns OFF -> UI shows disabled/paused state.
-      scannerGateway.adapterController.add(BluetoothAdapterState.off);
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
-
-      expect(find.text('Bluetooth is not ready'), findsOneWidget);
-      expect(find.text('Discovery: Paused (Bluetooth off)'), findsOneWidget);
+      expect(find.text('BLE relay: Running'), findsOneWidget);
+      expect(driver.writesController.hasListener, isTrue);
 
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
-      await tester.runAsync(() async {
-        await scanService.dispose();
-        await advertiseService.dispose();
-        await scannerGateway.close();
-        await advertiserGateway.close();
-      });
-    },
-  );
+      expect(driver.writesController.hasListener, isFalse);
+    }
 
-  testWidgets(
-    'forwarding skips peers whose verified nodeId is already in SOS route',
-    (tester) async {
-      final scannerGateway = _TestScannerGateway();
-      final advertiserGateway = _TestAdvertiserGateway();
-      final connectionService = _RecordingConnectionService();
-      final permissions = BlePermissions(gateway: _TestPermissionGateway());
-      final identity = _FixedIdentity(localId);
+    expect(transport.status.value.state, BleTransportState.running);
+    expect(server.stops, 0, reason: 'the screen never stops advertising');
+    expect(server.advertising, isTrue);
+    expect(server.hasWriteListener, isTrue, reason: 'still receiving');
+    expect(scanner.stops, 0, reason: 'the screen never stops the scan');
+    expect(scanner.isScanning, isTrue);
+    expect(scanner.hasListener, isTrue);
 
-      final scanService = BleScanService(
-        gateway: scannerGateway,
-        permissions: permissions,
-        deviceIdentity: identity,
-        staleCleanupInterval: const Duration(minutes: 5),
-      );
-      final advertiseService = BleAdvertiseService(
-        gateway: advertiserGateway,
-        permissions: permissions,
-        deviceIdentity: identity,
-      );
+    await stopTransport(tester);
+  });
 
-      scannerGateway.adapterController.add(BluetoothAdapterState.on);
-      scannerGateway.verifiedIds['AA:BB:CC:DD:EE:01'] = peerId;
-      scannerGateway.verifiedIds['AA:BB:CC:DD:EE:02'] = peerBId;
+  testWidgets('offers no scan or advertising controls', (tester) async {
+    init();
+    await startTransport(tester);
+    await tester.pumpWidget(MaterialApp(home: screen()));
+    await tester.pump();
+    for (final label in [
+      'Start scan',
+      'Stop scan',
+      'Start Advertising',
+      'Stop Advertising',
+    ]) {
+      expect(find.text(label), findsNothing);
+    }
+    await tester.pumpWidget(const SizedBox.shrink());
+    await stopTransport(tester);
+  });
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: NearbyDevicesScreen(
-            scanService: scanService,
-            advertiseService: advertiseService,
-            connectionService: connectionService,
-            permissions: permissions,
-            deviceIdentity: identity,
-          ),
-        ),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
+  testWidgets('lists peers from the transport as discovery changes', (
+    tester,
+  ) async {
+    init();
+    await startTransport(tester);
+    await tester.pumpWidget(MaterialApp(home: screen()));
+    await tester.pump();
+    expect(find.text('Discovered HERP peers (0)'), findsOneWidget);
 
-      scannerGateway.resultsController.add([
-        BleScanObservation(
-          remoteId: 'AA:BB:CC:DD:EE:01',
-          rssi: -55,
-          serviceUuids: const [BleConstants.herpServiceUuid],
-          serviceData: {
-            BleConstants.herpServiceUuid:
-                HerpDiscoveryCodec.encodeDiscoveryPayload(peerId),
-          },
-          device: BluetoothDevice.fromId('AA:BB:CC:DD:EE:01'),
-        ),
-        BleScanObservation(
-          remoteId: 'AA:BB:CC:DD:EE:02',
-          rssi: -60,
-          serviceUuids: const [BleConstants.herpServiceUuid],
-          serviceData: {
-            BleConstants.herpServiceUuid:
-                HerpDiscoveryCodec.encodeDiscoveryPayload(peerBId),
-          },
-          device: BluetoothDevice.fromId('AA:BB:CC:DD:EE:02'),
-        ),
-      ]);
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
+    scanner.emit([
+      herpAd(peerId, remoteId: 'AA:BB:CC:DD:EE:01'),
+      herpAd(localId, remoteId: 'AA:BB:CC:DD:EE:99'), // this phone
+    ]);
+    await tester.pump(); // scan batch reaches the directory
+    await tester.pump(); // its change notice rebuilds the screen
+    expect(find.text('Discovered HERP peers (1)'), findsOneWidget);
+    expect(find.text('HERP-AAAAAAAA'), findsOneWidget);
+    expect(find.text('This node: HERP-11111111'), findsOneWidget);
 
-      // Incoming SOS originated from peerId -> forwarding must skip peerId
-      // and send only to peerBId.
-      final incoming = SosMessage(
-        id: 'sos-forward-check',
-        originDeviceId: peerId,
-        createdAt: DateTime.utc(2026, 6, 1, 12, 0),
-        category: 'Medical',
-        description: 'Need help',
-        route: const [peerId],
-      );
-      advertiserGateway.dataController.add(
-        Uint8List.fromList(utf8.encode(incoming.encode())),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
+    await tester.pumpWidget(const SizedBox.shrink());
+    await stopTransport(tester);
+  });
 
-      expect(connectionService.calls, hasLength(1));
-      expect(connectionService.calls.single.$1, 'AA:BB:CC:DD:EE:02');
-      expect(connectionService.calls.single.$2.route, [peerId, localId]);
+  testWidgets('forwarding skips peers whose node ID is already in the route', (
+    tester,
+  ) async {
+    init();
+    await startTransport(tester);
+    await tester.pumpWidget(MaterialApp(home: screen()));
+    await tester.pump();
 
-      await tester.pumpWidget(const SizedBox.shrink());
-      await tester.pump();
-      await tester.runAsync(() async {
-        await scanService.dispose();
-        await advertiseService.dispose();
-        await scannerGateway.close();
-        await advertiserGateway.close();
-      });
-    },
-  );
+    scanner.emit([
+      herpAd(peerId, remoteId: 'AA:BB:CC:DD:EE:01'),
+      herpAd(peerBId, remoteId: 'AA:BB:CC:DD:EE:02'),
+    ]);
+    await tester.pump();
+
+    // Incoming SOS originated from peerId: forward only to peerBId.
+    final incoming = SosMessage(
+      id: 'sos-forward-check',
+      originDeviceId: peerId,
+      createdAt: DateTime.utc(2026, 6, 1, 12, 0),
+      category: 'Medical',
+      description: 'Need help',
+      route: const [peerId],
+    );
+    driver.writesController.add(
+      GattWrite(
+        characteristicUuid: BleConstants.rxCharacteristicUuid,
+        data: Uint8List.fromList(utf8.encode(incoming.encode())),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(connection.calls, hasLength(1));
+    expect(connection.calls.single.$1, 'AA:BB:CC:DD:EE:02');
+    expect(connection.calls.single.$2.route, [peerId, localId]);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await stopTransport(tester);
+  });
 
   testWidgets(
     'shows rationale and Open App Settings when permission permanently denied',
     (tester) async {
-      final scannerGateway = _TestScannerGateway();
-      final advertiserGateway = _TestAdvertiserGateway();
-      final permissions = BlePermissions(
-        gateway: _TestPermissionGateway(
-          granted: false,
-          permanentlyDenied: true,
-        ),
-      );
-      final identity = _FixedIdentity(localId);
-
-      final scanService = BleScanService(
-        gateway: scannerGateway,
-        permissions: permissions,
-        deviceIdentity: identity,
-        staleCleanupInterval: const Duration(minutes: 5),
-      );
-      final advertiseService = BleAdvertiseService(
-        gateway: advertiserGateway,
-        permissions: permissions,
-        deviceIdentity: identity,
-      );
-
+      init();
       await tester.pumpWidget(
         MaterialApp(
-          home: NearbyDevicesScreen(
-            scanService: scanService,
-            advertiseService: advertiseService,
-            permissions: permissions,
-            deviceIdentity: identity,
+          home: screen(
+            permissions: _TestPermissionGateway(
+              granted: false,
+              permanentlyDenied: true,
+            ),
           ),
         ),
       );
-      await tester.pumpAndSettle();
-
+      await tester.pump();
       expect(find.text('Bluetooth Permission Required'), findsOneWidget);
       expect(find.text('Open App Settings'), findsOneWidget);
       expect(find.text('Grant Permissions'), findsOneWidget);
-
+      expect(transport.status.value.state, BleTransportState.stopped);
       await tester.pumpWidget(const SizedBox.shrink());
-      await tester.pump();
-      await tester.runAsync(() async {
-        await scanService.dispose();
-        await advertiseService.dispose();
-        await scannerGateway.close();
-        await advertiserGateway.close();
-      });
-    },
-  );
-
-  testWidgets(
-    'separates discovery and advertising status, hides raw stack traces, and clears error on retry',
-    (tester) async {
-      final scannerGateway = _TestScannerGateway();
-      final advertiserGateway = _TestAdvertiserGateway()
-        ..startError = PlatformException(
-          code: 'error',
-          message: null,
-          details: null,
-          stacktrace:
-              'java.lang.NullPointerException\n'
-              '\tat dev.steenbakker.flutter_ble_peripheral.FlutterBlePeripheralManager.start(FlutterBlePeripheralManager.kt:171)',
-        );
-      final permissions = BlePermissions(gateway: _TestPermissionGateway());
-      final identity = _FixedIdentity(localId);
-
-      final scanService = BleScanService(
-        gateway: scannerGateway,
-        permissions: permissions,
-        deviceIdentity: identity,
-        staleCleanupInterval: const Duration(minutes: 5),
-      );
-      final advertiseService = BleAdvertiseService(
-        gateway: advertiserGateway,
-        permissions: permissions,
-        deviceIdentity: identity,
-      );
-
-      scannerGateway.adapterController.add(BluetoothAdapterState.on);
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: NearbyDevicesScreen(
-            scanService: scanService,
-            advertiseService: advertiseService,
-            permissions: permissions,
-            deviceIdentity: identity,
-          ),
-        ),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
-
-      // Discovery continues cleanly while advertising shows separate Failed status
-      // and a short user-friendly error message without raw Java stack traces.
-      expect(find.text('Discovery: Scanning continuously'), findsOneWidget);
-      expect(find.text('Searching for nearby HERP devices.'), findsOneWidget);
-      expect(find.text('Advertising: Failed'), findsOneWidget);
-      expect(find.textContaining('PlatformException'), findsNothing);
-      expect(find.textContaining('NullPointerException'), findsNothing);
-      expect(find.textContaining('FlutterBlePeripheralManager'), findsNothing);
-      expect(
-        find.textContaining('BLE advertising could not be started'),
-        findsOneWidget,
-      );
-
-      // Retrying advertising after resolving the failure clears the error.
-      advertiserGateway.startError = null;
-      await tester.tap(find.text('Start Advertising'));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
-
-      expect(find.text('Advertising: Active'), findsOneWidget);
-      expect(find.text('Advertising: Failed'), findsNothing);
-      expect(
-        find.textContaining('BLE advertising could not be started'),
-        findsNothing,
-      );
-
-      // Scan error clears cleanly when scanning is stopped.
-      scannerGateway.resultsController.addError(
-        PlatformException(
-          code: 'error',
-          stacktrace: 'java.lang.RuntimeException\n\tat scan()',
-        ),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
-      expect(find.text('Discovery: Failed'), findsOneWidget);
-      expect(find.textContaining('RuntimeException'), findsNothing);
-
-      await tester.ensureVisible(find.text('Stop scan'));
-      await tester.pump();
-      await tester.tap(find.text('Stop scan'));
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 10)),
-      );
-      await tester.pump();
-      expect(find.text('Discovery: Stopped'), findsOneWidget);
-      expect(find.text('Discovery: Failed'), findsNothing);
-
-      await tester.pumpWidget(const SizedBox.shrink());
-      await tester.pump();
-      await tester.runAsync(() async {
-        await scanService.dispose();
-        await advertiseService.dispose();
-        await scannerGateway.close();
-        await advertiserGateway.close();
-      });
     },
   );
 }

@@ -4,58 +4,80 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
+
+import '../../../core/ble/ble_advertise_service.dart';
+import '../../../core/ble/ble_connection_service.dart';
+import '../../../core/ble/ble_constants.dart';
+import '../../../core/ble/ble_peer_directory.dart';
+import '../../../core/ble/ble_permissions.dart';
+import '../../../core/ble/ble_transport_service.dart';
+import '../../../core/device/device_identity.dart';
 import '../../../core/location/location_service.dart';
 import '../../sos/models/sos_message.dart';
 import '../../sos/services/sos_creation_service.dart';
-import '../../../core/device/device_identity.dart';
-import '../../../core/ble/ble_connection_service.dart';
-import '../../../core/ble/ble_advertise_service.dart';
-import '../../../core/ble/ble_scan_service.dart';
-import '../../../core/ble/ble_transport_service.dart';
 
+/// Shows nearby HERP peers and the BLE transport's state.
+///
+/// A read-only consumer: [BleTransportService] owns scanning, advertising
+/// and the GATT server for the whole app. This screen never starts or stops
+/// them, so opening and closing it leaves the transport running.
 class NearbyDevicesScreen extends StatefulWidget {
-  const NearbyDevicesScreen({super.key});
+  const NearbyDevicesScreen({
+    super.key,
+    this.transport,
+    this.advertiseService,
+    this.connectionService,
+    this.locationService,
+    this.creationService,
+    this.permissions,
+    this.deviceIdentity,
+  });
+
+  final BleTransportService? transport;
+
+  /// Source of raw incoming writes for the legacy JSON relay below.
+  final BleAdvertiseService? advertiseService;
+  final BleConnectionService? connectionService;
+  final LocationService? locationService;
+  final SosCreationService? creationService;
+  final BlePermissions? permissions;
+  final DeviceIdentityProvider? deviceIdentity;
 
   @override
   State<NearbyDevicesScreen> createState() => _NearbyDevicesScreenState();
 }
 
 class _NearbyDevicesScreenState extends State<NearbyDevicesScreen> {
-  final BleScanService _bleService = BleScanService();
-  // Advertising and the GATT server belong to the app-wide BLE transport;
-  // this screen only reads incoming data and asks the transport to start.
-  final BleAdvertiseService _advertiseService = BleAdvertiseService.shared;
-  final BleTransportService _transport = BleTransportService.instance;
-  final BleConnectionService _connectionService = BleConnectionService();
-  final LocationService _locationService = LocationService();
-  late final SosCreationService _creationService = SosCreationService(
-    locationService: _locationService,
-  );
-  final Set<String> _handledSosIds = {};
-  // Stable per-installation node ID, the same one used as originDeviceId.
-  final DeviceIdentityProvider _nodeIdentity =
-      PersistentDeviceIdentityProvider.shared;
+  late final BleTransportService _transport =
+      widget.transport ?? BleTransportService.instance;
+  late final BleAdvertiseService _advertiseService =
+      widget.advertiseService ?? BleAdvertiseService.shared;
+  late final BlePermissions _permissions =
+      widget.permissions ?? BlePermissions();
+  late final DeviceIdentityProvider _nodeIdentity =
+      widget.deviceIdentity ?? PersistentDeviceIdentityProvider.shared;
+  late final BleConnectionService _connectionService =
+      widget.connectionService ?? BleConnectionService();
+  late final LocationService _locationService =
+      widget.locationService ?? LocationService();
+  late final SosCreationService _creationService =
+      widget.creationService ??
+      SosCreationService(
+        locationService: _locationService,
+        deviceIdentity: _nodeIdentity,
+      );
 
-final Set<String> _relayingSosIds = {};
+  final Set<String> _handledSosIds = {};
+  final Set<String> _relayingSosIds = {};
 
   StreamSubscription<Uint8List>? _receivedDataSubscription;
+
+  String? _localNodeId;
+  String? _permissionRationale;
+  BlePermissionResult? _lastPermissionResult;
   String? _receivedMessage;
   String? _transferStatus;
-  String? _sendingDeviceId;
-
-  bool _isAdvertising = false;
-  String? _advertiseMessage;
-  bool _isAdvertisingBusy = false;
-  StreamSubscription<List<ScanResult>>? _resultsSubscription;
-  StreamSubscription<bool>? _scanningSubscription;
-  StreamSubscription<BluetoothAdapterState>? _adapterSubscription;
-
-  final Map<String, ScanResult> _devices = {};
-
-  bool _isScanning = false;
-  bool _isLoading = false;
-  String? _error;
-  BluetoothAdapterState _adapterState = BluetoothAdapterState.unknown;
+  String? _sendingNodeId;
 
   String? _locationMessage;
   bool _gettingLocation = false;
@@ -63,238 +85,164 @@ final Set<String> _relayingSosIds = {};
   @override
   void initState() {
     super.initState();
+    _transport.status.addListener(_rebuild);
+    _transport.nearbyPeers.addListener(_rebuild);
+    // Shares the transport's single native write listener (onGattWrite).
+    _receivedDataSubscription = _advertiseService.receivedData.listen(
+      _handleIncomingSos,
+    );
+    unawaited(_loadIdentityAndPermissions());
+  }
 
-    _resultsSubscription = _bleService.scanResults.listen((results) {
-      if (!mounted) return;
+  void _rebuild() {
+    if (mounted) setState(() {});
+  }
 
-      setState(() {
-        for (final result in results) {
-          _devices[result.device.remoteId.str] = result;
-        }
-      });
+  List<BlePeer> get _peers =>
+      [..._transport.nearbyPeers.value]
+        ..sort((a, b) => b.lastSeen.compareTo(a.lastSeen));
+
+  Future<void> _loadIdentityAndPermissions() async {
+    final nodeId = await _nodeIdentity.getDeviceId();
+    final rationale = await _permissions.getPermissionRationale();
+    // Only checks; the transport already asked once at app start.
+    final permission = await _permissions.checkPermissions();
+    if (!mounted) return;
+    setState(() {
+      _localNodeId = nodeId;
+      _permissionRationale = rationale;
+      _lastPermissionResult = permission;
     });
-
-    _scanningSubscription = _bleService.isScanning.listen((scanning) {
-      if (!mounted) return;
-      setState(() => _isScanning = scanning);
-    });
-
-    _adapterSubscription = _bleService.adapterState.listen((state) {
-      if (!mounted) return;
-      setState(() => _adapterState = state);
-    });
-
-    _receivedDataSubscription = _advertiseService.receivedData.listen((data) {
-  _handleIncomingSos(data);
-});
-
-    _startRelayMode();
   }
 
   Future<void> _handleIncomingSos(Uint8List data) async {
-  try {
-    final rawMessage = utf8.decode(data);
-    final sos = SosMessage.decode(rawMessage);
+    try {
+      final rawMessage = utf8.decode(data);
+      final sos = SosMessage.decode(rawMessage);
 
-    // Handle each SOS only once during this app session.
-    if (!_handledSosIds.add(sos.id)) return;
+      // Handle each SOS only once during this app session.
+      if (!_handledSosIds.add(sos.id)) return;
 
+      if (!mounted) return;
+
+      setState(() {
+        _receivedMessage =
+            'SOS received!\n'
+            'ID: ${sos.id}\n'
+            'Origin: ${sos.originDeviceId}\n'
+            'Category: ${sos.category ?? "Unknown"}\n'
+            'Description: ${sos.description ?? "None"}\n'
+            'Hops: ${sos.hopCount}\n'
+            'Latitude: ${sos.latitude ?? "Unavailable"}\n'
+            'Longitude: ${sos.longitude ?? "Unavailable"}';
+      });
+
+      debugPrint('HERP received SOS: ${sos.id}');
+
+      // Forward without waiting for the UI or requiring a button tap.
+      await _forwardSos(sos);
+    } catch (e) {
+      debugPrint('HERP received invalid SOS data: $e');
+    }
+  }
+
+  Future<void> _forwardSos(SosMessage sos) async {
+    if (!_relayingSosIds.add(sos.id)) return;
+
+    try {
+      final relayDeviceId = await _nodeIdentity.getDeviceId();
+
+      // Prevent this relay (or the origin) from appearing twice in the route.
+      if (sos.hasVisited(relayDeviceId)) return;
+
+      if (!sos.canForward) {
+        debugPrint('HERP: maximum SOS hops reached: ${sos.id}');
+        return;
+      }
+
+      final forwardedSos = sos.forwardedBy(relayDeviceId);
+
+      // Copy the peers because discovery may update while sending.
+      final nearbyPeers = _peers;
+
+      for (final peer in nearbyPeers) {
+        if (!mounted) break;
+
+        // Route entries are persistent HERP node IDs, never MAC addresses.
+        if (forwardedSos.hasVisited(peer.nodeId)) continue;
+
+        final status = await _connectionService.sendSosMessage(
+          BluetoothDevice.fromId(peer.remoteId),
+          forwardedSos,
+        );
+
+        debugPrint(
+          'HERP relay ${sos.id} -> ${peer.nodeId} (${peer.remoteId}): $status',
+        );
+      }
+    } catch (e) {
+      debugPrint('HERP forwarding failed for ${sos.id}: $e');
+    } finally {
+      _relayingSosIds.remove(sos.id);
+    }
+  }
+
+  /// Asks for the BLE permissions again. The transport notices the grant on
+  /// its next watchdog check; this screen starts nothing itself.
+  Future<void> _requestPermissions() async {
+    final result = await _permissions.ensurePermissions();
+    final rationale = await _permissions.getPermissionRationale();
     if (!mounted) return;
-
     setState(() {
-      _receivedMessage =
-          'SOS received!\n'
-          'ID: ${sos.id}\n'
-          'Origin: ${sos.originDeviceId}\n'
-          'Category: ${sos.category ?? "Unknown"}\n'
-          'Description: ${sos.description ?? "None"}\n'
-          'Hops: ${sos.hopCount}\n'
-          'Latitude: ${sos.latitude ?? "Unavailable"}\n'
-          'Longitude: ${sos.longitude ?? "Unavailable"}';
+      _lastPermissionResult = result;
+      _permissionRationale = rationale;
     });
-
-    debugPrint('HERP received SOS: ${sos.id}');
-
-    // Forward without waiting for the UI or requiring a button tap.
-    await _forwardSos(sos);
-  } catch (e) {
-    debugPrint('HERP received invalid SOS data: $e');
   }
-}
 
-Future<void> _forwardSos(SosMessage sos) async {
-  if (!_relayingSosIds.add(sos.id)) return;
-
-  try {
-    final relayDeviceId = await _nodeIdentity.getDeviceId();
-
-    // Prevent this relay (or the origin) from appearing twice in the route.
-    if (sos.hasVisited(relayDeviceId)) return;
-
-    if (!sos.canForward) {
-      debugPrint('HERP: maximum SOS hops reached: ${sos.id}');
-      return;
-    }
-
-    final forwardedSos = sos.forwardedBy(relayDeviceId);
-
-    // Copy the list because scan results may change while sending.
-    final nearbyDevices = List<ScanResult>.from(_devices.values);
-
-    for (final result in nearbyDevices) {
-      if (!mounted) break;
-
-      final deviceId = result.device.remoteId.str;
-
-      // Don't send back to a device whose ID is already in the route.
-      if (forwardedSos.hasVisited(deviceId)) continue;
-
-      final status = await _connectionService.sendSosMessage(
-        result.device,
-        forwardedSos,
-      );
-
-      debugPrint(
-        'HERP relay ${sos.id} -> $deviceId: $status',
-      );
-    }
-  } catch (e) {
-    debugPrint('HERP forwarding failed for ${sos.id}: $e');
-  } finally {
-    _relayingSosIds.remove(sos.id);
-  }
-}
-
-  Future<void> _startAdvertising() async {
+  Future<void> _sendTestMessage(BlePeer peer) async {
     setState(() {
-      _isAdvertisingBusy = true;
-      _advertiseMessage = null;
+      _sendingNodeId = peer.nodeId;
+      _transferStatus = null;
     });
 
     try {
-      await _transport.start(); // no-op when already running
-      final status = _transport.status.value;
+      // Location is optional; the SOS is created even when GPS is unavailable.
+      final created = await _creationService.createSos(
+        category: 'Test',
+        description: 'Test SOS sent from Nearby Devices',
+      );
+      final sos = created.sos;
+
+      _handledSosIds.add(sos.id);
+
+      final message = await _connectionService.sendSosMessage(
+        BluetoothDevice.fromId(peer.remoteId),
+        sos,
+      );
 
       if (!mounted) return;
 
       setState(() {
-        _isAdvertising = status.state == BleTransportState.running;
-        _advertiseMessage = status.problems.isEmpty
-            ? 'Advertising as a HERP phone.'
-            : status.problems.join('\n');
+        _transferStatus = '${_shortId(peer.nodeId)}: $message';
       });
     } catch (error) {
+      debugPrint('HERP SOS transfer error: $error');
       if (!mounted) return;
 
       setState(() {
-        _advertiseMessage = 'Advertising failed: $error';
+        _transferStatus = BleErrorFormatter.format(
+          error,
+          fallback:
+              'SOS transfer failed. Please check Bluetooth and try again.',
+        );
       });
     } finally {
       if (mounted) {
-        setState(() => _isAdvertisingBusy = false);
+        setState(() => _sendingNodeId = null);
       }
     }
   }
 
-  Future<void> _stopAdvertising() async {
-    try {
-      await _transport.stop();
-
-      if (!mounted) return;
-
-      setState(() {
-        _isAdvertising = false;
-        _advertiseMessage = 'HERP BLE transport stopped.';
-      });
-    } catch (error) {
-      if (!mounted) return;
-
-      setState(() {
-        _advertiseMessage = 'Could not stop advertising: $error';
-      });
-    }
-  }
-
-  Future<void> _startScan() async {
-    setState(() {
-      _error = null;
-      _devices.clear();
-      _isLoading = true;
-    });
-
-    try {
-      await _bleService.startScan();
-    } catch (error) {
-      if (mounted) {
-        setState(() => _error = error.toString());
-      }
-    } finally {
-      if (mounted) {
-        setState(() => _isLoading = false);
-      }
-    }
-  }
-
-  Future<void> _stopScan() async {
-    try {
-      await _bleService.stopScan();
-    } catch (error) {
-      if (mounted) {
-        setState(() => _error = error.toString());
-      }
-    }
-  }
-
-  Future<void> _startRelayMode() async {
-  await _startAdvertising();
-
-  if (!mounted) return;
-
-  await _startScan();
-}
-
-Future<void> _sendTestMessage(ScanResult result) async {
-  final deviceId = result.device.remoteId.str;
-  final deviceName = _deviceDisplayName(result);
-
-  setState(() {
-    _sendingDeviceId = deviceId;
-    _transferStatus = null;
-  });
-
-  try {
-    // Location is optional; the SOS is created even when GPS is unavailable.
-    final created = await _creationService.createSos(
-      category: 'Test',
-      description: 'Test SOS sent from Nearby Devices',
-    );
-    final sos = created.sos;
-
-    _handledSosIds.add(sos.id);
-
-
-    final message = await _connectionService.sendSosMessage(
-      result.device,
-      sos,
-    );
-
-    if (!mounted) return;
-
-    setState(() {
-      _transferStatus = '$deviceName: $message';
-    });
-  } catch (error) {
-    if (!mounted) return;
-
-    setState(() {
-      _transferStatus = 'SOS transfer failed: $error';
-    });
-  } finally {
-    if (mounted) {
-      setState(() => _sendingDeviceId = null);
-    }
-  }
-}
   Future<void> _getLocation() async {
     setState(() {
       _gettingLocation = true;
@@ -312,10 +260,14 @@ Future<void> _sendTestMessage(ScanResult result) async {
             'Longitude: ${location.longitude}';
       });
     } catch (e) {
+      debugPrint('HERP location error: $e');
       if (!mounted) return;
 
       setState(() {
-        _locationMessage = 'Could not get location: $e';
+        _locationMessage = BleErrorFormatter.format(
+          e,
+          fallback: 'Could not get GPS location. Please try again.',
+        );
       });
     } finally {
       if (mounted) {
@@ -326,18 +278,21 @@ Future<void> _sendTestMessage(ScanResult result) async {
 
   @override
   void dispose() {
-    _resultsSubscription?.cancel();
-    _scanningSubscription?.cancel();
-    _adapterSubscription?.cancel();
+    // Listeners only: the transport, scan and advertisement outlive the screen.
+    _transport.status.removeListener(_rebuild);
+    _transport.nearbyPeers.removeListener(_rebuild);
     _receivedDataSubscription?.cancel();
-    _bleService.stopScan();
-    // Advertising stays on: the transport keeps receiving without this screen.
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final bluetoothOn = _adapterState == BluetoothAdapterState.on;
+    final status = _transport.status.value;
+    final running = status.state == BleTransportState.running;
+    final starting = status.state == BleTransportState.starting;
+    final peers = _peers;
+    final permissionBlocked =
+        _lastPermissionResult != null && !_lastPermissionResult!.isGranted;
 
     return Scaffold(
       appBar: AppBar(title: const Text('Nearby HERP Devices')),
@@ -347,14 +302,75 @@ Future<void> _sendTestMessage(ScanResult result) async {
           Card(
             child: ListTile(
               leading: Icon(
-                bluetoothOn ? Icons.bluetooth : Icons.bluetooth_disabled,
+                running ? Icons.bluetooth : Icons.bluetooth_disabled,
               ),
-              title: Text(
-                bluetoothOn ? 'Bluetooth is enabled' : 'Bluetooth is not ready',
+              title: Text('BLE relay: ${_statusLabel(status.state)}'),
+              subtitle: Text(
+                _localNodeId == null
+                    ? 'Discovery works locally without internet.'
+                    : 'This node: ${_shortId(_localNodeId!)}',
               ),
-              subtitle: const Text('Discovery works locally without internet.'),
             ),
           ),
+          for (final problem in status.problems)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                problem,
+                style: TextStyle(color: Theme.of(context).colorScheme.error),
+              ),
+            ),
+          if (permissionBlocked) ...[
+            const SizedBox(height: 12),
+            Card(
+              color: Theme.of(context).colorScheme.errorContainer,
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      _lastPermissionResult?.state ==
+                              BlePermissionState.locationServiceDisabled
+                          ? 'Location Services Required'
+                          : 'Bluetooth Permission Required',
+                      style: const TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      _lastPermissionResult?.message ??
+                          _permissionRationale ??
+                          'HERP needs Bluetooth permissions to discover peers.',
+                    ),
+                    if (_permissionRationale != null &&
+                        _lastPermissionResult?.message != null) ...[
+                      const SizedBox(height: 6),
+                      Text(
+                        _permissionRationale!,
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ],
+                    const SizedBox(height: 10),
+                    Wrap(
+                      spacing: 8,
+                      children: [
+                        FilledButton(
+                          onPressed: _requestPermissions,
+                          child: const Text('Grant Permissions'),
+                        ),
+                        if (_lastPermissionResult?.state ==
+                            BlePermissionState.permanentlyDenied)
+                          OutlinedButton(
+                            onPressed: _permissions.openSettings,
+                            child: const Text('Open App Settings'),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
           const SizedBox(height: 16),
           Card(
             child: Padding(
@@ -384,70 +400,13 @@ Future<void> _sendTestMessage(ScanResult result) async {
               ),
             ),
           ),
-          const SizedBox(height: 16),
-          Row(
-            children: [
-              Expanded(
-                child: FilledButton.icon(
-                  onPressed: _isLoading || _isScanning ? null : _startScan,
-                  icon: const Icon(Icons.search),
-                  label: const Text('Start scan'),
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: OutlinedButton.icon(
-                  onPressed: _isScanning ? _stopScan : null,
-                  icon: const Icon(Icons.stop),
-                  label: const Text('Stop scan'),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-
-          Row(
-            children: [
-              Expanded(
-                child: FilledButton.icon(
-                  onPressed: _isAdvertisingBusy || _isAdvertising
-                      ? null
-                      : _startAdvertising,
-                  icon: const Icon(Icons.bluetooth_searching),
-                  label: const Text('Start Advertising'),
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: OutlinedButton.icon(
-                  onPressed: _isAdvertising ? _stopAdvertising : null,
-                  icon: const Icon(Icons.stop_circle_outlined),
-                  label: const Text('Stop Advertising'),
-                ),
-              ),
-            ],
-          ),
-
-          if (_advertiseMessage != null) ...[
-            const SizedBox(height: 8),
-            Text(_advertiseMessage!),
-          ],
-          if (_isLoading || _isScanning) ...[
-            const SizedBox(height: 16),
+          if (starting) ...[
+            const SizedBox(height: 12),
             const LinearProgressIndicator(),
-            const SizedBox(height: 8),
-            const Text('Searching for HERP devices...'),
-          ],
-          if (_error != null) ...[
-            const SizedBox(height: 16),
-            Text(
-              _error!,
-              style: TextStyle(color: Theme.of(context).colorScheme.error),
-            ),
           ],
           const SizedBox(height: 24),
           Text(
-            'Discovered devices (${_devices.length})',
+            'Discovered HERP peers (${peers.length})',
             style: Theme.of(context).textTheme.titleMedium,
           ),
           const SizedBox(height: 8),
@@ -458,7 +417,6 @@ Future<void> _sendTestMessage(ScanResult result) async {
                 child: Text(_transferStatus!),
               ),
             ),
-
           if (_receivedMessage != null)
             Card(
               child: ListTile(
@@ -467,30 +425,32 @@ Future<void> _sendTestMessage(ScanResult result) async {
                 subtitle: Text(_receivedMessage!),
               ),
             ),
-          if (_devices.isEmpty && !_isScanning && !_isLoading)
+          if (peers.isEmpty)
             const Card(
               child: Padding(
                 padding: EdgeInsets.all(20),
                 child: Text(
-                  'No HERP devices found yet. '
-                  'Another device must advertise the HERP service UUID.',
+                  'No HERP peers found yet. Another phone running HERP must '
+                  'be nearby with Bluetooth on.',
                   textAlign: TextAlign.center,
                 ),
               ),
             ),
-          ..._devices.values.map((result) {
-            final displayName = _deviceDisplayName(result);
-
+          ...peers.map((peer) {
             return Card(
               child: ListTile(
                 leading: const Icon(Icons.smartphone),
-                title: Text(displayName),
-                subtitle: Text('ID: ${result.device.remoteId.str}'),
+                title: Text(_shortId(peer.nodeId)),
+                subtitle: Text(
+                  'Node ID: ${peer.nodeId}\n'
+                  'RSSI: ${peer.rssi} dBm · Seen ${_formatLastSeen(peer.lastSeen)}',
+                ),
+                isThreeLine: true,
                 trailing: IconButton(
                   tooltip: 'Send test message',
-                  onPressed: _sendingDeviceId == result.device.remoteId.str
+                  onPressed: _sendingNodeId == peer.nodeId
                       ? null
-                      : () => _sendTestMessage(result),
+                      : () => _sendTestMessage(peer),
                   icon: const Icon(Icons.send),
                 ),
               ),
@@ -501,13 +461,21 @@ Future<void> _sendTestMessage(ScanResult result) async {
     );
   }
 
-  String _deviceDisplayName(ScanResult result) {
-    final advertisedName = result.advertisementData.advName.trim();
-    if (advertisedName.isNotEmpty) return advertisedName;
+  static String _statusLabel(BleTransportState state) => switch (state) {
+    BleTransportState.stopped => 'Stopped',
+    BleTransportState.starting => 'Starting...',
+    BleTransportState.running => 'Running',
+    BleTransportState.failed => 'Needs attention',
+  };
 
-    final platformName = result.device.platformName.trim();
-    if (platformName.isNotEmpty) return platformName;
+  static String _shortId(String nodeId) =>
+      'HERP-${nodeId.substring(0, nodeId.length < 8 ? nodeId.length : 8).toUpperCase()}';
 
-    return 'HERP phone (${result.device.remoteId.str})';
+  String _formatLastSeen(DateTime lastSeen) {
+    final seconds = DateTime.now().difference(lastSeen).inSeconds;
+    if (seconds <= 2) return 'just now';
+    if (seconds < 60) return '${seconds}s ago';
+    final minutes = seconds ~/ 60;
+    return '${minutes}m ago';
   }
 }
