@@ -11,6 +11,7 @@ import '../../../core/device/device_identity.dart';
 import '../../../core/ble/ble_connection_service.dart';
 import '../../../core/ble/ble_advertise_service.dart';
 import '../../../core/ble/ble_scan_service.dart';
+import '../../../core/ble/ble_transport_service.dart';
 
 class NearbyDevicesScreen extends StatefulWidget {
   const NearbyDevicesScreen({super.key});
@@ -21,7 +22,10 @@ class NearbyDevicesScreen extends StatefulWidget {
 
 class _NearbyDevicesScreenState extends State<NearbyDevicesScreen> {
   final BleScanService _bleService = BleScanService();
-  final BleAdvertiseService _advertiseService = BleAdvertiseService();
+  // Advertising and the GATT server belong to the app-wide BLE transport;
+  // this screen only reads incoming data and asks the transport to start.
+  final BleAdvertiseService _advertiseService = BleAdvertiseService.shared;
+  final BleTransportService _transport = BleTransportService.instance;
   final BleConnectionService _connectionService = BleConnectionService();
   final LocationService _locationService = LocationService();
   late final SosCreationService _creationService = SosCreationService(
@@ -168,14 +172,16 @@ Future<void> _forwardSos(SosMessage sos) async {
     });
 
     try {
-      final message = await _advertiseService.startAdvertising();
-      final advertising = await _advertiseService.isAdvertising;
+      await _transport.start(); // no-op when already running
+      final status = _transport.status.value;
 
       if (!mounted) return;
 
       setState(() {
-        _isAdvertising = advertising;
-        _advertiseMessage = message;
+        _isAdvertising = status.state == BleTransportState.running;
+        _advertiseMessage = status.problems.isEmpty
+            ? 'Advertising as a HERP phone.'
+            : status.problems.join('\n');
       });
     } catch (error) {
       if (!mounted) return;
@@ -192,13 +198,13 @@ Future<void> _forwardSos(SosMessage sos) async {
 
   Future<void> _stopAdvertising() async {
     try {
-      await _advertiseService.stopAdvertising();
+      await _transport.stop();
 
       if (!mounted) return;
 
       setState(() {
         _isAdvertising = false;
-        _advertiseMessage = 'HERP advertising stopped.';
+        _advertiseMessage = 'HERP BLE transport stopped.';
       });
     } catch (error) {
       if (!mounted) return;
@@ -325,7 +331,7 @@ Future<void> _sendTestMessage(ScanResult result) async {
     _adapterSubscription?.cancel();
     _receivedDataSubscription?.cancel();
     _bleService.stopScan();
-    _advertiseService.stopAdvertising();
+    // Advertising stays on: the transport keeps receiving without this screen.
     super.dispose();
   }
 

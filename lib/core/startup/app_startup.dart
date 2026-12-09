@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../ble/ble_transport_service.dart';
 import '../network/connectivity_service.dart';
 import '../sos/sos_upload_service.dart';
 import '../storage/database_service.dart';
@@ -22,6 +23,7 @@ class AppStartup {
     required this.expireOldSos,
     required this.startRecovery,
     required this.startUploads,
+    this.startBleTransport,
   });
 
   /// SOS age after which it is no longer forwarded, and how long an expired
@@ -40,6 +42,7 @@ class AppStartup {
     ),
     startRecovery: RecoveryService.instance.init,
     startUploads: SosUploadService.instance.init,
+    startBleTransport: BleTransportService.instance.start,
   );
 
   final Future<void> Function() openDatabase;
@@ -47,6 +50,10 @@ class AppStartup {
   final Future<void> Function() expireOldSos;
   final Future<void> Function() startRecovery;
   final Future<void> Function() startUploads;
+
+  /// Starts the offline BLE transport (receiving needs storage). Optional so
+  /// tests and builds without Bluetooth can leave it out.
+  final Future<void> Function()? startBleTransport;
 
   /// Whether SOS messages can be saved on this phone. Anything that stores an
   /// SOS must not report success unless this is [StorageState.ready] and the
@@ -91,6 +98,8 @@ class AppStartup {
     _servicesStarted = true;
     await _guard('expiry', expireOldSos);
     await _guard('recovery', startRecovery);
+    final startBle = startBleTransport;
+    if (startBle != null) unawaited(_guard('BLE transport', startBle));
     // Cloud sync is optional; it must never hold up anything local.
     unawaited(_guard('uploads', startUploads));
   }
