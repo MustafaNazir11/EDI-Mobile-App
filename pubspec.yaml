@@ -45,7 +45,6 @@ dependencies:
   flutter_secure_storage: ^11.2.0
   shared_preferences: ^2.5.6
 
-  material_ui: any
 dev_dependencies:
   flutter_test:
     sdk: flutter

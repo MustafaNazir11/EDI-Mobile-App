@@ -1,4 +1,4 @@
-import 'package:material_ui/material_ui.dart';
+import 'package:flutter/material.dart';
 
 import '../../ble/screens/nearby_devices_screen.dart';
 import '../../../core/theme/app_colors.dart';
