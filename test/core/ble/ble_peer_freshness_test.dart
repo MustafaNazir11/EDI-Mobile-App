@@ -1,29 +1,8 @@
-import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:herp_mobile/core/ble/ble_constants.dart';
 import 'package:herp_mobile/core/ble/ble_discovery_service.dart';
 import 'package:herp_mobile/core/ble/ble_peer_directory.dart';
 
 import 'fake_gatt.dart';
-
-/// A scan result as flutter_blue_plus reports a HERP phone.
-ScanResult scanResult(String nodeId, DateTime timeStamp, {String? remoteId}) =>
-    ScanResult(
-      device: BluetoothDevice.fromId(remoteId ?? 'AA:BB:CC:DD:EE:01'),
-      advertisementData: AdvertisementData(
-        advName: '',
-        txPowerLevel: null,
-        appearance: null,
-        connectable: true,
-        manufacturerData: {
-          BleConstants.nodeIdManufacturerId: nodeIdToBytes(nodeId),
-        },
-        serviceData: const {},
-        serviceUuids: [Guid(BleConstants.herpServiceUuid)],
-      ),
-      rssi: -55,
-      timeStamp: timeStamp,
-    );
 
 void main() {
   final t0 = DateTime.utc(2026, 12, 9, 12);
