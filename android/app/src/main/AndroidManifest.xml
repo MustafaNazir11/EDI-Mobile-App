@@ -1,28 +1,34 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <!-- Location permissions: required for BLE scanning on Android 11 and below
+         (API <= 30), and used by SOS GPS location across all Android versions. -->
     <uses-permission
         android:name="android.permission.ACCESS_COARSE_LOCATION" />
-        
+    <uses-permission
+        android:name="android.permission.ACCESS_FINE_LOCATION" />
+
     <uses-feature
         android:name="android.hardware.bluetooth_le"
         android:required="false" />
 
-    <uses-permission
-        android:name="android.permission.BLUETOOTH_SCAN"
-        android:usesPermissionFlags="neverForLocation" />
-
-    <uses-permission
-        android:name="android.permission.BLUETOOTH_CONNECT" />
-
+    <!-- Android 11 and below (API <= 30) legacy BLE permissions -->
     <uses-permission
         android:name="android.permission.BLUETOOTH"
         android:maxSdkVersion="30" />
-
     <uses-permission
         android:name="android.permission.BLUETOOTH_ADMIN"
         android:maxSdkVersion="30" />
 
+    <!-- Android 12 and above (API 31+) BLE runtime permissions.
+         HERP never derives physical location from BLE scan results. -->
     <uses-permission
-        android:name="android.permission.ACCESS_FINE_LOCATION" />
+        android:name="android.permission.BLUETOOTH_SCAN"
+        android:usesPermissionFlags="neverForLocation"
+        tools:targetApi="s" />
+    <uses-permission
+        android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission
+        android:name="android.permission.BLUETOOTH_ADVERTISE" />
     <application
         android:label="herp_mobile"
         android:name="${applicationName}"

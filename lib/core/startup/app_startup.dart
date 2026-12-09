@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../ble/ble_transport_service.dart';
 import '../network/connectivity_service.dart';
