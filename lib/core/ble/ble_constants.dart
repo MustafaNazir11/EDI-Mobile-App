@@ -1,3 +1,7 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
+
 class BleConstants {
   BleConstants._();
 
@@ -19,4 +23,82 @@ class BleConstants {
   /// another discovery scheme. Its manufacturer data in the scan response is
   /// this phone's 16-byte HERP node ID.
   static const int nodeIdManufacturerId = 0xFFFF;
+}
+
+/// Converts raw BLE/platform exceptions into concise user-facing messages
+/// without exposing Java exceptions or stack traces.
+class BleErrorFormatter {
+  BleErrorFormatter._();
+
+  static String format(
+    Object error, {
+    required String fallback,
+    bool isAdvertising = false,
+  }) {
+    if (error is PlatformException) {
+      final combined =
+          '${error.code} ${error.message ?? ''} ${error.details ?? ''} ${error.stacktrace ?? ''}'
+              .toLowerCase();
+
+      if (combined.contains('advertise_failed_feature_unsupported') ||
+          combined.contains('unsupported')) {
+        return 'BLE advertising is not supported on this device.';
+      }
+      if (combined.contains('advertise_failed_data_too_large')) {
+        return 'BLE advertising data exceeded the packet limit. Please restart advertising and try again.';
+      }
+      if (combined.contains('advertise_failed_too_many_advertisers')) {
+        return 'Too many BLE advertisers are active on this device. Close other Bluetooth apps and try again.';
+      }
+      if (combined.contains('advertise_failed_already_started')) {
+        return 'BLE advertising is already active.';
+      }
+      if (combined.contains('nullpointerexception') ||
+          combined.contains('advertise_failed_internal_error')) {
+        return isAdvertising
+            ? 'BLE advertising could not be started on this device. Please check Bluetooth and try again.'
+            : fallback;
+      }
+      if (combined.contains('securityexception') ||
+          combined.contains('permission') ||
+          combined.contains('unauthorized') ||
+          combined.contains('denied')) {
+        return 'Required Bluetooth permissions are missing. Please grant Nearby Devices permissions and try again.';
+      }
+      if (combined.contains('location')) {
+        return 'Location Services are turned off. Please enable Location and try again.';
+      }
+      if (combined.contains('bluetooth') &&
+          (combined.contains('off') ||
+              combined.contains('disabled') ||
+              combined.contains('turnedoff'))) {
+        return 'Bluetooth is turned off. Please enable Bluetooth and try again.';
+      }
+      return fallback;
+    }
+
+    if (error is TimeoutException) {
+      return 'The Bluetooth operation timed out. Please try again.';
+    }
+
+    var text = error.toString().trim();
+    for (final prefix in const ['Exception: ', 'StateError: ', 'Bad state: ']) {
+      if (text.startsWith(prefix)) {
+        text = text.substring(prefix.length).trim();
+      }
+    }
+
+    final lower = text.toLowerCase();
+    final looksTechnical =
+        text.isEmpty ||
+        text.contains('\n') ||
+        text.length > 160 ||
+        lower.contains('platformexception(') ||
+        lower.contains('java.') ||
+        lower.contains('kotlin.') ||
+        lower.contains('nullpointerexception') ||
+        lower.contains('#0 ');
+
+    return looksTechnical ? fallback : text;
+  }
 }
