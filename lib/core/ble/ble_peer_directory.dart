@@ -103,8 +103,17 @@ class BlePeerDirectory {
   // Insertion order is least recently seen first.
   final Map<String, BlePeer> _peers = {};
   final StreamController<BlePeer> _appeared = StreamController.broadcast();
+  final StreamController<void> _changed = StreamController.broadcast();
 
   Stream<BlePeer> get onPeerAppeared => _appeared.stream;
+
+  /// Fires whenever [peers] may have changed: a peer stored or refreshed
+  /// from a newer advertisement, or forgotten by [prune] or [maxPeers].
+  Stream<void> get onChanged => _changed.stream;
+
+  void _notifyChanged() {
+    if (!_changed.isClosed) _changed.add(null);
+  }
 
   bool _isStale(BlePeer peer, DateTime now) =>
       now.difference(peer.lastSeen) > staleAfter;
@@ -134,6 +143,7 @@ class BlePeerDirectory {
     if ((previous == null || _isStale(previous, now)) && !_appeared.isClosed) {
       _appeared.add(peer);
     }
+    _notifyChanged();
     return peer;
   }
 
@@ -156,8 +166,13 @@ class BlePeerDirectory {
     final now = _now();
     final before = _peers.length;
     _peers.removeWhere((_, p) => _isStale(p, now));
-    return before - _peers.length;
+    final removed = before - _peers.length;
+    if (removed > 0) _notifyChanged();
+    return removed;
   }
 
-  Future<void> dispose() => _appeared.close();
+  Future<void> dispose() async {
+    await _appeared.close();
+    await _changed.close();
+  }
 }

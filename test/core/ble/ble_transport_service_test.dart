@@ -44,7 +44,11 @@ void main() {
   late List<SosMessage> stored;
   late BleTransportService transport;
 
-  void init({int maxPendingWrites = 256, Future<String> Function()? nodeId}) {
+  void init({
+    int maxPendingWrites = 256,
+    Future<String> Function()? nodeId,
+    Future<String?> Function({required bool request})? permissions,
+  }) {
     server = FakeServerPort();
     scanner = FakeScanner();
     bluetooth = StreamController.broadcast();
@@ -58,6 +62,7 @@ void main() {
       bluetoothOn: bluetooth.stream,
       maxPendingWrites: maxPendingWrites,
       onSosStored: stored.add,
+      permissions: permissions,
     );
   }
 
@@ -302,6 +307,57 @@ void main() {
       async.flushMicrotasks();
       expect(transport.status.value.state, BleTransportState.running);
       expect(server.hasWriteListener, isTrue);
+      expect(scanner.isScanning, isTrue);
+      stop(async);
+    });
+  });
+
+  test('nearbyPeers follows discovery and empties on stop', () {
+    fakeAsync((async) {
+      init();
+      final seen = <List<String>>[];
+      transport.nearbyPeers.addListener(
+        () => seen.add([for (final p in transport.nearbyPeers.value) p.nodeId]),
+      );
+      transport.start();
+      async.flushMicrotasks();
+      scanner.emit([herpAd(nodeB), herpAd(nodeA)]); // nodeA is this phone
+      async.flushMicrotasks();
+      expect(transport.nearbyPeers.value.single.nodeId, nodeB);
+      expect(
+        transport.peers!.directory.peer(nodeB),
+        isNotNull,
+        reason: 'the screen and the connector read the same directory',
+      );
+      stop(async);
+      expect(transport.nearbyPeers.value, isEmpty);
+      expect(seen.first, [nodeB]);
+    });
+  });
+
+  test('missing permissions block start; prompts once, then only checks', () {
+    fakeAsync((async) {
+      final requests = <bool>[];
+      String? denial = 'Bluetooth permissions were denied.';
+      init(
+        permissions: ({required bool request}) async {
+          requests.add(request);
+          return denial;
+        },
+      );
+      transport.start();
+      async.flushMicrotasks();
+      expect(transport.status.value.state, BleTransportState.failed);
+      expect(transport.status.value.problems, [denial]);
+      expect(server.startedWith, isEmpty, reason: 'nothing starts unasked');
+      expect(scanner.starts, 0);
+
+      async.elapse(const Duration(seconds: 15));
+      expect(requests, [true, false], reason: 'a refusal is not re-prompted');
+
+      denial = null; // granted in Settings
+      async.elapse(const Duration(seconds: 15));
+      expect(transport.status.value.state, BleTransportState.running);
       expect(scanner.isScanning, isTrue);
       stop(async);
     });

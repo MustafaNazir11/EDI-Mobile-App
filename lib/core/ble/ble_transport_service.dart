@@ -8,6 +8,7 @@ import 'package:herp_mobile/core/ble/ble_discovery_service.dart';
 import 'package:herp_mobile/core/ble/ble_gatt_link.dart';
 import 'package:herp_mobile/core/ble/ble_peer_connector.dart';
 import 'package:herp_mobile/core/ble/ble_peer_directory.dart';
+import 'package:herp_mobile/core/ble/ble_permissions.dart';
 import 'package:herp_mobile/core/ble/ble_transfer_receiver.dart';
 import 'package:herp_mobile/core/device/device_identity.dart';
 import 'package:herp_mobile/core/storage/partial_transfer_store.dart';
@@ -54,7 +55,23 @@ class BleTransportService {
     this.watchdogInterval = const Duration(seconds: 15),
     this.maxPendingWrites = 256,
     this.onSosStored,
+    this.permissions,
   });
+
+  /// Member 2's runtime permission check: prompts when [request], otherwise
+  /// only checks. Location being off is not a blocker here; discovery reports
+  /// it on its own, and advertising does not need it.
+  static Future<String?> checkBlePermissions({required bool request}) async {
+    final permissions = BlePermissions();
+    final result = request
+        ? await permissions.ensurePermissions()
+        : await permissions.checkPermissions();
+    if (result.isGranted ||
+        result.state == BlePermissionState.locationServiceDisabled) {
+      return null;
+    }
+    return result.message ?? 'Bluetooth permissions were not granted.';
+  }
 
   static final BleTransportService instance = BleTransportService(
     server: BleAdvertiseService.shared,
@@ -69,6 +86,7 @@ class BleTransportService {
               state == BluetoothAdapterState.off,
         )
         .map((state) => state == BluetoothAdapterState.on),
+    permissions: checkBlePermissions,
   );
 
   final GattServerPort server;
@@ -92,9 +110,18 @@ class BleTransportService {
   /// Called once for each SOS newly stored from a peer (Phase 2e relays it).
   final void Function(SosMessage sos)? onSosStored;
 
+  /// Returns null when BLE permissions are granted, otherwise what the user
+  /// must fix. Asked with request: true once per app run (it may prompt);
+  /// watchdog retries only check, so a refusal is never re-prompted.
+  final Future<String?> Function({required bool request})? permissions;
+
   final ValueNotifier<BleTransportStatus> status = ValueNotifier(
     const BleTransportStatus(BleTransportState.stopped),
   );
+
+  /// Nearby HERP peers, refreshed whenever the directory changes. Exists
+  /// before [start], so a screen can listen at once; empty while stopped.
+  final ValueNotifier<List<BlePeer>> nearbyPeers = ValueNotifier(const []);
 
   String? _ownNodeId;
   TransferReceiver? _receiver;
@@ -103,6 +130,8 @@ class BleTransportService {
   BlePeerConnector? _peers;
   StreamSubscription<Uint8List>? _writes;
   StreamSubscription<bool>? _adapter;
+  StreamSubscription<void>? _peerChanges;
+  bool _permissionsRequested = false;
   Timer? _watchdog;
   bool _wanted = false;
   bool _bluetoothOff = false;
@@ -141,6 +170,16 @@ class BleTransportService {
 
   Future<void> _bringUp({bool restart = false}) async {
     try {
+      final check = permissions;
+      if (check != null) {
+        final denied = await check(request: !_permissionsRequested);
+        _permissionsRequested = true;
+        if (denied != null) {
+          _setupProblem = denied; // the watchdog re-checks
+          _publishStatus();
+          return;
+        }
+      }
       final ownNodeId = _ownNodeId ??= await nodeId();
       _receiver ??= TransferReceiver(
         store: store,
@@ -151,7 +190,10 @@ class BleTransportService {
         _onWrite,
         onError: (Object error) => log('GATT write stream error: $error'),
       );
-      _directory ??= BlePeerDirectory(ownNodeId: ownNodeId);
+      final directory = _directory ??= BlePeerDirectory(ownNodeId: ownNodeId);
+      _peerChanges ??= directory.onChanged.listen(
+        (_) => nearbyPeers.value = directory.peers,
+      );
       _peers ??= BlePeerConnector(directory: _directory!, connector: connector);
       _discovery ??= BleDiscoveryService(
         scanner: scanner,
@@ -247,6 +289,9 @@ class BleTransportService {
     _adapter = null;
     _writes?.cancel().ignore();
     _writes = null;
+    _peerChanges?.cancel().ignore();
+    _peerChanges = null;
+    nearbyPeers.value = const [];
     await _discovery?.stop();
     try {
       await server.stop();

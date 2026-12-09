@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:developer';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:herp_mobile/core/ble/ble_constants.dart';
 import 'package:herp_mobile/core/ble/ble_peer_directory.dart';
@@ -35,9 +36,10 @@ abstract interface class BleScanner {
 class FbpBleScanner implements BleScanner {
   @override
   Stream<List<BleAdvertisement>> get results => FlutterBluePlus.onScanResults
-      .map((batch) => [for (final r in batch) _toAdvertisement(r)]);
+      .map((batch) => [for (final r in batch) toAdvertisement(r)]);
 
-  static BleAdvertisement _toAdvertisement(ScanResult r) => BleAdvertisement(
+  @visibleForTesting
+  static BleAdvertisement toAdvertisement(ScanResult r) => BleAdvertisement(
     remoteId: r.device.remoteId.str,
     serviceUuids: [for (final g in r.advertisementData.serviceUuids) g.str128],
     manufacturerData: r.advertisementData.manufacturerData,
