@@ -3,7 +3,8 @@ import 'dart:async';
 import 'package:herp_mobile/core/storage/sos_repository.dart';
 import 'package:herp_mobile/core/network/connectivity_service.dart';
 import 'package:herp_mobile/core/auth/auth_service.dart';
-import 'package:herp_mobile/core/network/backend_client.dart';
+import 'package:herp_mobile/core/sos/backend_sender.dart';
+import 'package:herp_mobile/core/transport/sos_peer_transport.dart';
 import 'package:herp_mobile/features/sos/models/sos_message.dart';
 
 /// Service for uploading pending SOS messages to the backend.
@@ -17,11 +18,13 @@ class SosUploadService {
       SosUploadService._privateConstructor();
 
   final SosRepository _repository = SosRepository.instance;
-  final AuthService _auth = AuthService.instance;
+  // Injectable for tests, like BackendSosSender.client.
+  late Future<bool> Function() isLoggedIn = AuthService.instance.isLoggedIn;
+  late ConnectivityService connectivity = ConnectivityService.instance;
+  late SosPeerTransport backend = BackendSosSender.instance;
 
   // Connectivity monitoring
   StreamSubscription? _connectivitySubscription;
-  final ConnectivityService _connectivityService = ConnectivityService.instance;
 
   // Upload processing guard
   bool _isProcessingUploads = false;
@@ -33,8 +36,8 @@ class SosUploadService {
   ///
   /// Start monitoring connectivity and authentication state.
   Future<void> init() async {
-    await _connectivityService.start();
-    _connectivitySubscription = _connectivityService.status.listen(
+    await connectivity.start();
+    _connectivitySubscription = connectivity.status.listen(
       _onConnectivityChange,
     );
 
@@ -65,8 +68,7 @@ class SosUploadService {
       return;
     }
 
-    final isLoggedIn = await _auth.isLoggedIn();
-    if (!isLoggedIn) {
+    if (!await isLoggedIn()) {
       // Check if we have auth_required uploads - pause them
       return;
     }
@@ -89,24 +91,11 @@ class SosUploadService {
     _scheduleNextRetry();
   }
 
-  /// Attempt to upload a single SOS message.
+  /// Attempt to upload a single SOS message. Failures are recorded by
+  /// [BackendSosSender] (retry time, auth required, permanent failure), so
+  /// one failure never stops the other uploads.
   Future<void> _attemptSingleUpload(SosMessage sos) async {
-    final client = BackendClient.instance;
-    final backendIncidentId = await client.createIncident(
-      title: 'Emergency SOS from ${sos.originDeviceId}',
-      description: 'Automatic SOS from emergency device',
-      type: 'other',
-      latitude: sos.latitude,
-      longitude: sos.longitude,
-      address: null,
-      details: null,
-    );
-
-    // Mark as uploaded
-    await _repository.markBackendUploadSucceeded(
-      sos.id,
-      backendIncidentId.toString(),
-    );
+    await backend.sendSos(sos, 'backend');
   }
 
   /// Schedule the next retry for failed uploads.
