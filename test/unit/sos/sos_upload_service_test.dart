@@ -93,17 +93,25 @@ void main() {
     );
     expect(await repository.saveSosIfNotExists(sos), isTrue);
 
+    // Polls instead of sleeping a fixed time, which flakes under load.
+    Future<Map<String, dynamic>?> uploadIs(String status) async {
+      Map<String, dynamic>? record;
+      for (var i = 0; i < 100; i++) {
+        record = await repository.getBackendUploadBySosId(sos.id);
+        if (record?['status'] == status) break;
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      return record;
+    }
+
     await uploads.init();
-    await Future<void>.delayed(const Duration(milliseconds: 100));
-    var record = await repository.getBackendUploadBySosId(sos.id);
+    var record = await uploadIs(BackendUploadStatus.failed);
     expect(record?['status'], BackendUploadStatus.failed);
     expect(record?['next_retry_at'], isNotNull, reason: 'retry scheduled');
 
     network.online = true;
     network.changes.add([ConnectivityResult.wifi]);
-    await Future<void>.delayed(const Duration(milliseconds: 600));
-
-    record = await repository.getBackendUploadBySosId(sos.id);
+    record = await uploadIs(BackendUploadStatus.uploaded);
     expect(record?['status'], BackendUploadStatus.uploaded);
     expect(record?['backend_incident_id'], '101');
     expect(backend.created, 1);
