@@ -59,10 +59,10 @@ class BackendClient {
         'title': title,
         'description': description,
         'type': type,
-        if (latitude != null) 'latitude': latitude,
-        if (longitude != null) 'longitude': longitude,
-        if (address != null) 'address': address,
-        if (details != null) 'details': details,
+        'latitude': ?latitude,
+        'longitude': ?longitude,
+        'address': ?address,
+        'details': ?details,
       },
     );
 
@@ -98,10 +98,10 @@ class BackendClient {
         'title': title,
         'description': description,
         'type': type,
-        if (latitude != null) 'latitude': latitude,
-        if (longitude != null) 'longitude': longitude,
-        if (address != null) 'address': address,
-        if (details != null) 'details': details,
+        'latitude': ?latitude,
+        'longitude': ?longitude,
+        'address': ?address,
+        'details': ?details,
       },
     );
 
