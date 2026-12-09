@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../ble/screens/nearby_devices_screen.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../incidents/screens/report_incident_screen.dart';
+import '../../sos/services/queued_sos_sender.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -62,8 +63,9 @@ class _HomeScreenState extends State<HomeScreen> {
                           _EmergencyActionCard(
                             onReportTap: () => Navigator.of(context).push(
                               MaterialPageRoute<void>(
-                                builder: (context) =>
-                                    const ReportIncidentScreen(),
+                                builder: (context) => ReportIncidentScreen(
+                                  sender: QueuedSosSender(),
+                                ),
                               ),
                             ),
                           ),
@@ -91,6 +93,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                   MaterialPageRoute<void>(
                                     builder: (context) => ReportIncidentScreen(
                                       initialCategory: category,
+                                      sender: QueuedSosSender(),
                                     ),
                                   ),
                                 ),
